@@ -1,0 +1,156 @@
+using EditGraf.Models;
+using EditGraf.Services;
+
+namespace EditGraf.Tests;
+
+public sealed class GraphAlgorithmsServiceTests
+{
+    private readonly GraphAlgorithmsService _algorithms = new();
+
+    [Fact]
+    public void Traverse_UsesDeterministicBreadthFirstAndDepthFirstOrder()
+    {
+        var graph = CreateGraph(
+            ("A", "B"), ("A", "C"), ("B", "D"), ("C", "E"));
+
+        var breadthFirst = _algorithms.Traverse(graph, Id(graph, "A"), breadthFirst: true)
+            .Select(step => step.ActiveNodes.Single())
+            .Select(id => Label(graph, id));
+        var depthFirst = _algorithms.Traverse(graph, Id(graph, "A"), breadthFirst: false)
+            .Select(step => step.ActiveNodes.Single())
+            .Select(id => Label(graph, id));
+
+        Assert.Equal(new[] { "A", "B", "C", "D", "E" }, breadthFirst);
+        Assert.Equal(new[] { "A", "B", "D", "C", "E" }, depthFirst);
+    }
+
+    [Fact]
+    public void Traverse_StepsHoldImmutableVisitedSnapshots()
+    {
+        var graph = CreateGraph(("A", "B"));
+        var steps = _algorithms.Traverse(graph, Id(graph, "A"), breadthFirst: true).ToArray();
+
+        Assert.DoesNotContain(Id(graph, "B"), steps[0].VisitedNodes);
+        Assert.Contains(Id(graph, "B"), steps[1].VisitedNodes);
+        Assert.Throws<NotSupportedException>(() =>
+            ((ISet<Guid>)steps[0].VisitedNodes).Add(Id(graph, "B")));
+    }
+
+    [Fact]
+    public void ShortestPath_SupportsZeroWeightsAndRespectsDirectedDisconnectedEdges()
+    {
+        var graph = CreateGraph(("A", "B", 0d), ("B", "C", 2d), ("X", "A", 1d));
+
+        var reachable = _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "C"));
+        var unreachable = _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "X"));
+
+        Assert.Equal(2d, reachable.Value);
+        Assert.Equal(new[] { "A", "B", "C" }, reachable.Path.Select(id => Label(graph, id)));
+        Assert.Contains("обновлены", reachable.Steps[0].Description, StringComparison.Ordinal);
+        Assert.Empty(unreachable.Path);
+        Assert.True(double.IsPositiveInfinity(unreachable.Value));
+    }
+
+    [Fact]
+    public void ShortestPath_RejectsNegativeWeights()
+    {
+        var graph = CreateGraph(("A", "B", -1d));
+
+        Assert.Throws<ArgumentException>(() =>
+            _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "B")));
+    }
+
+    [Fact]
+    public void MaximumFlow_UsesResidualReverseEdgesToRerouteFlow()
+    {
+        var graph = CreateGraph(
+            ("s", "a", 1d),
+            ("s", "b", 1d),
+            ("a", "c", 1d),
+            ("a", "d", 1d),
+            ("b", "c", 1d),
+            ("c", "t", 1d),
+            ("d", "t", 1d));
+
+        var result = _algorithms.MaximumFlow(graph, Id(graph, "s"), Id(graph, "t"));
+
+        Assert.Equal(2d, result.Value);
+        Assert.Equal(0d, Edge(graph, "a", "c").Flow);
+        Assert.Equal(1d, Edge(graph, "b", "c").Flow);
+        Assert.Equal(1d, Edge(graph, "a", "d").Flow);
+        Assert.All(result.Steps[0].EdgeFlows!.Values, flow => Assert.Equal(0d, flow));
+        var firstAugmentation = result.Steps[1].EdgeFlows!;
+        var rerouting = Assert.Single(
+            result.Steps,
+            step => step.Description.Contains("обратная остаточная дуга", StringComparison.Ordinal));
+        Assert.Equal(1d, firstAugmentation[Edge(graph, "a", "c").Id]);
+        Assert.Equal(0d, rerouting.EdgeFlows![Edge(graph, "a", "c").Id]);
+    }
+
+    [Fact]
+    public void MaximumFlow_RejectsEqualSourceAndSink()
+    {
+        var graph = CreateGraph(isDirected: true, Array.Empty<(string Source, string Target, double Weight)>());
+
+        Assert.Throws<ArgumentException>(() =>
+            _algorithms.MaximumFlow(graph, Id(graph, "A"), Id(graph, "A")));
+    }
+
+    [Fact]
+    public void MinimumSpanningTree_ReturnsForestForDisconnectedUndirectedGraph()
+    {
+        var graph = CreateGraph(
+            isDirected: false,
+            ("A", "B", 3d),
+            ("B", "C", 1d),
+            ("A", "C", 4d));
+        graph.Nodes.Add(new GraphNode { Label = "D" });
+
+        var result = _algorithms.MinimumSpanningTree(graph);
+
+        Assert.Equal(4d, result.Value);
+        Assert.Equal(2, result.Steps.Last().SelectedEdges.Count);
+        Assert.Contains("остовный лес", result.Summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static GraphModel CreateGraph(params (string Source, string Target)[] edges) =>
+        CreateGraph(isDirected: true, edges.Select(edge => (edge.Source, edge.Target, 1d)).ToArray());
+
+    private static GraphModel CreateGraph(params (string Source, string Target, double Weight)[] edges) =>
+        CreateGraph(isDirected: true, edges);
+
+    private static GraphModel CreateGraph(
+        bool isDirected,
+        params (string Source, string Target, double Weight)[] edges)
+    {
+        var labels = edges.SelectMany(edge => new[] { edge.Source, edge.Target }).Distinct().ToList();
+        if (labels.Count == 0)
+        {
+            labels.Add("A");
+        }
+
+        var nodes = labels.Select(label => new GraphNode { Label = label }).ToList();
+        var ids = nodes.ToDictionary(node => node.Label, node => node.Id);
+        return new GraphModel
+        {
+            IsDirected = isDirected,
+            Nodes = nodes,
+            Edges = edges.Select(edge => new GraphEdge
+            {
+                SourceId = ids[edge.Source],
+                TargetId = ids[edge.Target],
+                Weight = edge.Weight,
+                Capacity = edge.Weight
+            }).ToList()
+        };
+    }
+
+    private static Guid Id(GraphModel graph, string label) =>
+        graph.Nodes.Single(node => node.Label == label).Id;
+
+    private static string Label(GraphModel graph, Guid id) =>
+        graph.Nodes.Single(node => node.Id == id).Label;
+
+    private static GraphEdge Edge(GraphModel graph, string source, string target) =>
+        graph.Edges.Single(edge => edge.SourceId == Id(graph, source) && edge.TargetId == Id(graph, target));
+}
