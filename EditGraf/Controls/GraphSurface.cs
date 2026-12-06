@@ -85,6 +85,17 @@ public sealed class GraphSurface : Control
             DrawNode(context, node);
         }
 
+        if (Step?.Distances is { } distances)
+        {
+            foreach (var node in Graph.Nodes)
+            {
+                if (distances.TryGetValue(node.Id, out var distance))
+                {
+                    DrawDistanceLabel(context, node, distance);
+                }
+            }
+        }
+
         if (MarkerPosition is { } marker)
         {
             context.DrawEllipse(Brush.Parse("#FB923C"), new Pen(Brushes.White, 3), marker, 10, 10);
@@ -308,6 +319,38 @@ public sealed class GraphSurface : Control
             formatted.Height + 6);
         context.DrawRectangle(Brush.Parse("#F8FAFC"), new Pen(Brush.Parse("#CBD5E1"), 0.8), rect, 5);
         context.DrawText(formatted, new Point(rect.X + 6, rect.Y + 3));
+    }
+
+    private void DrawDistanceLabel(DrawingContext context, GraphNode node, double distance)
+    {
+        var value = distance switch
+        {
+            double.PositiveInfinity => "∞",
+            double.NegativeInfinity => "−∞",
+            _ => distance.ToString("R", CultureInfo.CurrentCulture)
+        };
+        var text = new FormattedText(
+            $"d = {value}", CultureInfo.CurrentCulture, FlowDirection.LeftToRight,
+            Typeface.Default, 12, Brush.Parse("#1E3A8A"));
+        var width = text.Width + 12;
+        var height = text.Height + 4;
+        var left = node.X - width / 2;
+        var top = node.Y - NodeRadius - height - 4;
+        if (top < 2 || Graph.Edges.Any(edge => edge.SourceId == node.Id && edge.TargetId == node.Id))
+        {
+            left = node.X + NodeRadius + 4;
+            if (left + width > Bounds.Width - 2)
+            {
+                left = node.X - NodeRadius - width - 4;
+            }
+            top = node.Y - NodeRadius;
+        }
+
+        left = Math.Clamp(left, 2, Math.Max(2, Bounds.Width - width - 2));
+        top = Math.Clamp(top, 2, Math.Max(2, Bounds.Height - height - 2));
+        var badge = new Rect(left, top, width, height);
+        context.DrawRectangle(Brush.Parse("#EFF6FF"), new Pen(Brush.Parse("#93C5FD"), 1), badge, 4);
+        context.DrawText(text, new Point(left + 6, top + 2));
     }
 
     private IBrush EdgeColor(GraphEdge edge)

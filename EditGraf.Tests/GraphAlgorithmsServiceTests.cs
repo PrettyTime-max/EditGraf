@@ -46,9 +46,30 @@ public sealed class GraphAlgorithmsServiceTests
 
         Assert.Equal(2d, reachable.Value);
         Assert.Equal(new[] { "A", "B", "C" }, reachable.Path.Select(id => Label(graph, id)));
-        Assert.Contains("обновлены", reachable.Steps[0].Description, StringComparison.Ordinal);
+        Assert.True(double.IsPositiveInfinity(reachable.Steps[0].Distances![Id(graph, "B")]));
+        Assert.Equal(Edge(graph, "A", "B").Id, Assert.Single(reachable.Steps[1].ActiveEdges));
+        Assert.Equal(0d, reachable.Steps[1].Distances![Id(graph, "B")]);
         Assert.Empty(unreachable.Path);
         Assert.True(double.IsPositiveInfinity(unreachable.Value));
+    }
+
+    [Fact]
+    public void ShortestPath_ShowsEachExaminedEdgeIncludingRejectedAlternatives()
+    {
+        var graph = CreateGraph(("A", "B", 1d), ("A", "C", 4d), ("A", "D", 8d),
+            ("B", "A", 1d), ("B", "C", 3d), ("B", "D", 2d), ("D", "C", 5d));
+        var result = _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "D"));
+        var checks = result.Steps.Where(step => step.ActiveEdges.Count > 0).ToArray();
+
+        Assert.Equal(graph.Edges.Select(edge => edge.Id), checks.Select(step => Assert.Single(step.ActiveEdges)));
+        Assert.Contains("уже обработана", checks[3].Description);
+        Assert.Contains("той же длины", checks[4].Description);
+        Assert.Equal(8d, checks[2].Distances![Id(graph, "D")]);
+        Assert.Equal(3d, checks[5].Distances![Id(graph, "D")]);
+        Assert.Contains("более длинный", checks[6].Description);
+        Assert.Equal(4d, checks[6].Distances![Id(graph, "C")]);
+        Assert.Equal(new[] { "A", "B", "D" }, result.Path.Select(id => Label(graph, id)));
+        Assert.Empty(result.Steps[^1].ActiveEdges);
     }
 
     [Fact]
