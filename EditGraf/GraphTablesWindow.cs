@@ -1,30 +1,30 @@
-using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Layout;
 using Avalonia.Media;
 using EditGraf.Models;
+using EditGraf.Services;
 
 namespace EditGraf;
 
 public sealed class GraphTablesWindow : Window
 {
+    private readonly ScrollViewer _adjacencyView = CreateMatrixView();
+    private readonly ScrollViewer _incidenceView = CreateMatrixView();
     private readonly TabControl _tabs = new();
-    private readonly ScrollViewer _adjacencyViewer = new()
+    private readonly ComboBox _displayMode = new()
     {
-        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto
-    };
-    private readonly ScrollViewer _incidenceViewer = new()
-    {
-        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-        VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        ItemsSource = new[] { "Обычная матрица", "Вес / пропускная способность" },
+        SelectedIndex = 0
     };
     private GraphModel _graph;
 
-    public GraphTablesWindow(GraphModel graph)
+    public bool IsIncidenceSelected => _tabs.SelectedIndex == 1;
+
+    public GraphTablesWindow(GraphModel graph, Action<GraphTablesWindow> export)
     {
-        _graph = graph ?? throw new ArgumentNullException(nameof(graph));
+        _graph = graph;
         Title = "Таблицы графа — EditGraf";
         Width = 780;
         Height = 560;
@@ -32,136 +32,90 @@ public sealed class GraphTablesWindow : Window
         MinHeight = 360;
         Background = Brush.Parse("#F3F6FB");
 
-        _tabs.Margin = new Thickness(10);
-        _tabs.Items.Add(new TabItem { Header = "Смежность", Content = _adjacencyViewer });
-        _tabs.Items.Add(new TabItem { Header = "Инцидентность", Content = _incidenceViewer });
-        Content = _tabs;
-        UpdateGraph(graph);
+        var exportButton = new Button { Content = "Экспорт CSV" };
+        exportButton.Click += (_, _) => export(this);
+        var toolbar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Children = { _displayMode, exportButton }
+        };
+        var grid = new Grid { RowDefinitions = new RowDefinitions("Auto,*"), Margin = new Thickness(10), RowSpacing = 8 };
+        grid.Children.Add(toolbar);
+        _tabs.Items.Add(new TabItem { Header = "Смежность", Content = _adjacencyView });
+        _tabs.Items.Add(new TabItem { Header = "Инцидентность", Content = _incidenceView });
+        _tabs.SelectedIndex = 0;
+        Grid.SetRow(_tabs, 1);
+        grid.Children.Add(_tabs);
+        Content = grid;
+
+        _tabs.SelectionChanged += (_, _) => RefreshMatrix();
+        _displayMode.SelectionChanged += (_, _) => RefreshMatrix();
+        RefreshMatrix();
     }
 
     public void UpdateGraph(GraphModel graph)
     {
-        _graph = graph ?? throw new ArgumentNullException(nameof(graph));
-        var selectedTab = Math.Clamp(_tabs.SelectedIndex, 0, 1);
-        _adjacencyViewer.Content = BuildAdjacencyMatrix();
-        _incidenceViewer.Content = BuildIncidenceMatrix();
-        _tabs.SelectedIndex = selectedTab;
+        _graph = graph;
+        RefreshMatrix();
     }
 
-    private Control BuildAdjacencyMatrix()
+    private void RefreshMatrix()
     {
-        var nodes = _graph.Nodes;
-        var matrix = new Grid { ShowGridLines = true };
-        matrix.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
-        matrix.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-        for (var column = 0; column < nodes.Count; column++)
+        var data = GraphMatrix.Create(_graph, IsIncidenceSelected, _displayMode.SelectedIndex == 1);
+        var matrix = new Grid { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+        for (var column = 0; column <= data.Columns.Length; column++)
         {
-            matrix.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(78)));
+            matrix.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto) { MinWidth = 70 });
         }
-
-        for (var row = 0; row < nodes.Count; row++)
+        for (var row = 0; row <= data.Rows.Length; row++)
         {
             matrix.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
         }
 
-        AddMatrixCell(matrix, 0, 0, "Вершина", header: true);
-        for (var column = 0; column < nodes.Count; column++)
+        AddCell(matrix, 0, 0, "Вершина", header: true);
+        for (var column = 0; column < data.Columns.Length; column++)
         {
-            AddMatrixCell(matrix, column + 1, 0, nodes[column].Label, header: true);
+            AddCell(matrix, column + 1, 0, data.Columns[column], header: true);
         }
-
-        for (var row = 0; row < nodes.Count; row++)
+        for (var row = 0; row < data.Rows.Length; row++)
         {
-            AddMatrixCell(matrix, 0, row + 1, nodes[row].Label, header: true);
-            for (var column = 0; column < nodes.Count; column++)
+            AddCell(matrix, 0, row + 1, data.Rows[row], header: true);
+            for (var column = 0; column < data.Columns.Length; column++)
             {
-                var edge = _graph.Edges.FirstOrDefault(item =>
-                    item.SourceId == nodes[row].Id && item.TargetId == nodes[column].Id
-                    || !_graph.IsDirected && item.SourceId == nodes[column].Id && item.TargetId == nodes[row].Id);
-                AddMatrixCell(
-                    matrix,
-                    column + 1,
-                    row + 1,
-                    edge is null ? "—" : edge.Weight.ToString("0.##", CultureInfo.CurrentCulture));
+                AddCell(matrix, column + 1, row + 1, data.Cells[row, column]);
             }
         }
 
-        return matrix;
+        var view = IsIncidenceSelected ? _incidenceView : _adjacencyView;
+        view.Content = matrix;
     }
 
-    private Control BuildIncidenceMatrix()
+    private static ScrollViewer CreateMatrixView() => new()
     {
-        var nodes = _graph.Nodes;
-        var edges = _graph.Edges;
-        var matrix = new Grid { ShowGridLines = true };
-        matrix.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
-        matrix.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-        for (var column = 0; column < edges.Count; column++)
-        {
-            matrix.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(88)));
-        }
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+    };
 
-        for (var row = 0; row < nodes.Count; row++)
-        {
-            matrix.RowDefinitions.Add(new RowDefinition(GridLength.Auto));
-        }
-
-        AddMatrixCell(matrix, 0, 0, "Вершина", header: true);
-        for (var column = 0; column < edges.Count; column++)
-        {
-            var edge = edges[column];
-            var source = nodes.FirstOrDefault(node => node.Id == edge.SourceId)?.Label ?? "?";
-            var target = nodes.FirstOrDefault(node => node.Id == edge.TargetId)?.Label ?? "?";
-            var arrow = _graph.IsDirected ? "→" : "—";
-            AddMatrixCell(matrix, column + 1, 0, $"{source}{arrow}{target}", header: true);
-        }
-
-        for (var row = 0; row < nodes.Count; row++)
-        {
-            AddMatrixCell(matrix, 0, row + 1, nodes[row].Label, header: true);
-            for (var column = 0; column < edges.Count; column++)
-            {
-                var edge = edges[column];
-                var value = edge.SourceId == nodes[row].Id && edge.TargetId == nodes[row].Id
-                    ? _graph.IsDirected ? 0 : 2
-                    : edge.SourceId == nodes[row].Id
-                        ? _graph.IsDirected ? -1 : 1
-                        : edge.TargetId == nodes[row].Id ? 1 : 0;
-                AddMatrixCell(matrix, column + 1, row + 1, value.ToString(CultureInfo.CurrentCulture));
-            }
-        }
-
-        var content = new StackPanel { Spacing = 6 };
-        content.Children.Add(MakeText("Ориентированные: −1 у начала, +1 у конца. Петля: 0. Неориентированная петля: 2."));
-        content.Children.Add(matrix);
-        return content;
-    }
-
-    private static void AddMatrixCell(Grid grid, int column, int row, string text, bool header = false)
+    private static void AddCell(Grid grid, int column, int row, string text, bool header = false)
     {
         var cell = new Border
         {
-            Background = header ? Brush.Parse("#E2E8F0") : Brush.Parse("#FFFFFF"),
-            Padding = new Thickness(6, 5),
+            Background = Brush.Parse(header ? "#E2E8F0" : "#FFFFFF"),
+            BorderBrush = Brush.Parse("#CBD5E1"),
+            BorderThickness = new Thickness(0, 0, 1, 1),
+            Padding = new Thickness(8, 5),
             Child = new TextBlock
             {
                 Text = text,
                 Foreground = Brush.Parse("#1E293B"),
                 FontSize = 12,
                 FontWeight = header ? FontWeight.SemiBold : FontWeight.Normal,
-                HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Center
+                HorizontalAlignment = HorizontalAlignment.Center
             }
         };
         Grid.SetColumn(cell, column);
         Grid.SetRow(cell, row);
         grid.Children.Add(cell);
     }
-
-    private static TextBlock MakeText(string text) => new()
-    {
-        Text = text,
-        FontSize = 13,
-        Foreground = Brush.Parse("#1E293B"),
-        TextWrapping = TextWrapping.Wrap
-    };
 }

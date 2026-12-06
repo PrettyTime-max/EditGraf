@@ -21,6 +21,10 @@ public sealed class GraphAlgorithmsService
         var adapter = GraphAdapter.Create(graph);
         EnsureNodeExists(adapter, startId, nameof(startId));
         EnsureNodeExists(adapter, endId, nameof(endId));
+        if (startId == endId)
+        {
+            return ZeroLengthPath(adapter, startId);
+        }
 
         foreach (var edge in graph.Edges)
         {
@@ -35,7 +39,6 @@ public sealed class GraphAlgorithmsService
         var visited = new HashSet<Guid>();
         var selectedEdges = new HashSet<Guid>();
         var steps = new List<AlgorithmStep>();
-        var relaxations = new List<string>();
         var frontier = new PriorityQueue<Guid, (double Distance, string Label, Guid Id)>();
         distances[startId] = 0;
         frontier.Enqueue(startId, (0, adapter.GetNode(startId).Label, startId));
@@ -52,44 +55,77 @@ public sealed class GraphAlgorithmsService
                 selectedEdges.Add(parent.Edge.Id);
             }
 
-            foreach (var (targetId, edge) in adapter.GetNeighbors(currentId))
+            var name = adapter.GetNode(currentId).Label;
+            var details = new List<string>
             {
+                $"Из очереди выбрана {name} с наименьшим расстоянием {Number(priority.Distance)}. Это расстояние зафиксировано."
+            };
+            if (currentId == startId)
+                details.Add("Расстояние до начальной вершины равно 0, до остальных изначально равно ∞.");
+            var updated = new List<string>();
+            var neighbors = adapter.GetNeighbors(currentId).ToArray();
+            if (neighbors.Length == 0)
+                details.Add("Доступных переходов из вершины нет.");
+
+            foreach (var (targetId, edge) in neighbors)
+            {
+                var target = adapter.GetNode(targetId).Label;
+                var transition = $"{name} → {target} (вес {Number(edge.Weight)})";
                 if (visited.Contains(targetId))
                 {
+                    details.Add($"{transition}: расстояние {Number(distances[targetId])} уже зафиксировано.");
                     continue;
                 }
 
                 var candidate = distances[currentId] + edge.Weight;
-                if (!double.IsFinite(candidate) || candidate >= distances[targetId])
+                if (!double.IsFinite(candidate))
                 {
+                    details.Add($"{transition}: сумма выходит за числовой диапазон.");
+                    continue;
+                }
+
+                var calculation = DescribeRelaxation(name, target, distances[currentId], edge.Weight, candidate, distances[targetId]);
+                if (candidate >= distances[targetId])
+                {
+                    details.Add($"{calculation}. Расстояние оставлено без изменения.");
                     continue;
                 }
 
                 distances[targetId] = candidate;
                 parents[targetId] = (currentId, edge);
-                frontier.Enqueue(targetId, (candidate, adapter.GetNode(targetId).Label, targetId));
-                relaxations.Add($"{adapter.GetNode(targetId).Label}={candidate.ToString("R", CultureInfo.InvariantCulture)}");
+                frontier.Enqueue(targetId, (candidate, target, targetId));
+                updated.Add($"{target} = {Number(candidate)}");
+                details.Add($"{calculation}. Новое расстояние принято, предшественник — {name}.");
             }
 
             var arrivalEdgeIds = parents.TryGetValue(currentId, out parent)
                 ? new[] { parent.Edge.Id }
                 : Array.Empty<Guid>();
+            var pendingVertices = FormatFrontier(distances, visited, adapter);
+            if (pendingVertices.Length == 0)
+            {
+                var unreachable = OrderByLabel(distances.Keys.Where(id => double.IsPositiveInfinity(distances[id])), adapter);
+                var names = NodeLabels(unreachable, adapter);
+                details.Add(names.Length == 0
+                    ? "Все вершины обработаны."
+                    : $"Больше нет вершин с известным расстоянием. Недостижимы из старта: {names}.");
+            }
             steps.Add(CreateStep(
-                $"Обработана вершина {adapter.GetNode(currentId).Label}; " +
-                (relaxations.Count == 0 ? "расстояния не изменились." : $"обновлены: {string.Join(", ", relaxations)}."),
+                $"Обработана вершина {name}; " +
+                (updated.Count == 0 ? "расстояния не изменились." : $"обновлены: {string.Join(", ", updated)}."),
                 [currentId],
                 visited,
                 arrivalEdgeIds,
                 selectedEdges,
-                FormatFrontier(distances, visited, adapter)));
-            relaxations.Clear();
+                $"Очередь по расстоянию: {OrEmpty(pendingVertices)}",
+                details: details));
         }
 
         if (double.IsPositiveInfinity(distances[endId]))
         {
             return new AlgorithmResult(
                 steps.AsReadOnly(),
-                $"Путь из {adapter.GetNode(startId).Label} в {adapter.GetNode(endId).Label} не существует.",
+                "Нет маршрута",
                 Array.Empty<Guid>(),
                 double.PositiveInfinity);
         }
@@ -103,20 +139,160 @@ public sealed class GraphAlgorithmsService
             distances[endId]);
     }
 
+    public AlgorithmResult BellmanFord(GraphModel graph, Guid startId, Guid endId)
+    {
+        var adapter = GraphAdapter.Create(graph);
+        EnsureNodeExists(adapter, startId, nameof(startId));
+        EnsureNodeExists(adapter, endId, nameof(endId));
+        if (startId == endId)
+        {
+            return ZeroLengthPath(adapter, startId);
+        }
+
+        if (graph.Edges.Any(edge => !double.IsFinite(edge.Weight)))
+        {
+            throw new ArgumentException("Bellman–Ford requires finite edge weights.", nameof(graph));
+        }
+
+        var nodes = OrderByLabel(graph.Nodes.Select(node => node.Id), adapter).ToArray();
+        var arcs = nodes.SelectMany(source => adapter.GetNeighbors(source)
+            .Select(neighbor => (Source: source, Target: neighbor.TargetId, Edge: neighbor.ModelEdge))).ToArray();
+        var distances = nodes.ToDictionary(id => id, _ => double.PositiveInfinity);
+        var parents = new Dictionary<Guid, (Guid NodeId, GraphEdge Edge)>();
+        var steps = new List<AlgorithmStep>();
+        distances[startId] = 0;
+        steps.Add(CreateStep($"Начальная вершина: {adapter.GetNode(startId).Label}.", [startId], [startId], [], [],
+            details: ["Начальное расстояние равно 0. Расстояния до остальных вершин равны ∞."]));
+
+        double Candidate(Guid source, GraphEdge edge)
+        {
+            var candidate = distances[source] + edge.Weight;
+            if (!double.IsFinite(candidate))
+            {
+                throw new InvalidOperationException("The path length exceeds the supported numeric range.");
+            }
+
+            return candidate;
+        }
+
+        for (var pass = 1; pass < nodes.Length; pass++)
+        {
+            var changed = 0;
+            var details = new List<string>();
+            foreach (var (source, target, edge) in arcs)
+            {
+                var from = adapter.GetNode(source).Label;
+                var to = adapter.GetNode(target).Label;
+                if (!double.IsFinite(distances[source]))
+                {
+                    details.Add($"{from} → {to} (вес {Number(edge.Weight)}): до {from} пока нет пути.");
+                    continue;
+                }
+
+                var candidate = Candidate(source, edge);
+                var calculation = DescribeRelaxation(from, to, distances[source], edge.Weight, candidate, distances[target]);
+                if (candidate >= distances[target])
+                {
+                    details.Add($"{calculation}. Расстояние оставлено без изменения.");
+                    continue;
+                }
+
+                distances[target] = candidate;
+                parents[target] = (source, edge);
+                changed++;
+                details.Add($"{calculation}. Новое расстояние принято, предшественник — {from}.");
+                steps.Add(CreateStep(
+                    $"Проход {pass}: обновлено расстояние до {to}.",
+                    [source, target],
+                    nodes.Where(id => double.IsFinite(distances[id])),
+                    [edge.Id],
+                    parents.Values.Select(parent => parent.Edge.Id),
+                    details: details));
+                details.Clear();
+            }
+
+            if (changed == 0)
+                details.Add("Расстояния больше не меняются. Основные проходы завершены.");
+            steps.Add(CreateStep(
+                $"Проход {pass}: обновлений расстояния — {changed}.",
+                [],
+                nodes.Where(id => double.IsFinite(distances[id])),
+                [],
+                parents.Values.Select(parent => parent.Edge.Id),
+                $"Расстояния: {string.Join(", ", nodes.Select(id => $"{adapter.GetNode(id).Label} = {Number(distances[id])}"))}",
+                details: details));
+
+            if (changed == 0)
+            {
+                break;
+            }
+        }
+
+        var improvingArcs = arcs.Where(arc => double.IsFinite(distances[arc.Source])
+            && Candidate(arc.Source, arc.Edge) < distances[arc.Target])
+            .ToArray();
+        var affected = improvingArcs.Select(arc => arc.Target).ToHashSet();
+        var pending = new Queue<Guid>(affected);
+        while (pending.TryDequeue(out var current))
+        {
+            foreach (var (target, _) in adapter.GetNeighbors(current))
+            {
+                if (affected.Add(target))
+                {
+                    pending.Enqueue(target);
+                }
+            }
+        }
+
+        var cycleDetails = improvingArcs.Select(arc => DescribeRelaxation(
+            adapter.GetNode(arc.Source).Label, adapter.GetNode(arc.Target).Label,
+            distances[arc.Source], arc.Edge.Weight, Candidate(arc.Source, arc.Edge), distances[arc.Target])).ToList();
+        cycleDetails.Add(affected.Count == 0
+            ? "После основных проходов ни одно ребро не уменьшает расстояние. Достижимых отрицательных циклов нет."
+            : $"Вершины под влиянием отрицательного цикла: {NodeLabels(OrderByLabel(affected, adapter), adapter)}. " +
+              (affected.Contains(endId) ? "Конечная вершина среди них." : "Конечная вершина вне этого множества."));
+        steps.Add(CreateStep("Проверка отрицательных циклов.",
+            affected, nodes.Where(id => double.IsFinite(distances[id])),
+            improvingArcs.Select(arc => arc.Edge.Id), parents.Values.Select(parent => parent.Edge.Id),
+            details: cycleDetails));
+
+        if (affected.Contains(endId))
+        {
+            return new AlgorithmResult(steps.AsReadOnly(),
+                "Кратчайший путь не определён: на маршруте доступен цикл отрицательного веса.",
+                Array.Empty<Guid>(), double.NegativeInfinity);
+        }
+
+        if (double.IsPositiveInfinity(distances[endId]))
+        {
+            return new AlgorithmResult(steps.AsReadOnly(),
+                "Нет маршрута",
+                Array.Empty<Guid>(), double.PositiveInfinity);
+        }
+
+        var path = BuildPath(startId, endId, parents);
+        return new AlgorithmResult(steps.AsReadOnly(),
+            $"Кратчайший путь: {string.Join(" → ", path.Select(id => adapter.GetNode(id).Label))}; " +
+            $"длина: {distances[endId].ToString("R", CultureInfo.InvariantCulture)}.",
+            path.AsReadOnly(), distances[endId]);
+    }
+
+    private static AlgorithmResult ZeroLengthPath(GraphAdapter adapter, Guid id)
+    {
+        var label = adapter.GetNode(id).Label;
+        var step = CreateStep($"Начальная и конечная вершина: {label}.", [id], [id], [], []);
+        return new AlgorithmResult([step], $"Кратчайший путь: {label}. Длина: 0.", [id], 0);
+    }
+
     public AlgorithmResult MaximumFlow(GraphModel graph, Guid sourceId, Guid sinkId)
     {
         var adapter = GraphAdapter.Create(graph);
         EnsureNodeExists(adapter, sourceId, nameof(sourceId));
         EnsureNodeExists(adapter, sinkId, nameof(sinkId));
 
-        if (!graph.IsDirected)
+        if (!graph.IsDirected && sourceId != sinkId)
         {
             throw new ArgumentException("Maximum flow requires a directed graph.", nameof(graph));
-        }
-
-        if (sourceId == sinkId)
-        {
-            throw new ArgumentException("The source and sink must be different nodes.", nameof(sinkId));
         }
 
         foreach (var edge in graph.Edges)
@@ -132,29 +308,46 @@ public sealed class GraphAlgorithmsService
             edge.Flow = 0;
         }
 
+        if (sourceId == sinkId)
+        {
+            var label = adapter.GetNode(sourceId).Label;
+            var step = CreateStep($"Источник и сток совпадают: {label}.",
+                [sourceId], [sourceId], [], [], edgeFlows: SnapshotFlows(graph));
+            return new AlgorithmResult([step], "Максимальный поток: 0.", [], 0);
+        }
+
         var steps = new List<AlgorithmStep>();
         steps.Add(CreateStep(
             "Начальный поток равен 0.",
+            [sourceId, sinkId],
+            [sourceId],
             [],
             [],
-            [],
-            [],
-            edgeFlows: SnapshotFlows(graph)));
+            edgeFlows: SnapshotFlows(graph),
+            details: [$"Источник — {adapter.GetNode(sourceId).Label}, сток — {adapter.GetNode(sinkId).Label}.",
+                "Поиск в ширину проверяет переходы с положительной остаточной пропускной способностью."]));
         var totalFlow = 0d;
-        var finalReachable = new HashSet<Guid>();
 
         while (true)
         {
+            var searchDetails = new List<string>();
             var foundPath = TryFindAugmentingPath(
                 graph,
                 adapter,
                 sourceId,
                 sinkId,
+                searchDetails,
                 out var parents,
                 out var reachable);
-            finalReachable = reachable;
             if (!foundPath)
             {
+                searchDetails.Add("Очередь пуста. Сток в остаточной сети недостижим.");
+                steps.Add(CreateStep(
+                    totalFlow == 0 ? "Сток недостижим по дугам с положительной пропускной способностью."
+                        : "Увеличивающих путей больше нет.",
+                    [], reachable, [], graph.Edges.Where(edge => edge.Flow > 0).Select(edge => edge.Id),
+                    $"Достижимы из источника: {NodeLabels(OrderByLabel(reachable, adapter), adapter)}",
+                    SnapshotFlows(graph), searchDetails));
                 break;
             }
 
@@ -171,8 +364,10 @@ public sealed class GraphAlgorithmsService
             }
 
             path.Reverse();
+            searchDetails.Add($"Минимальный остаток на пути: min({string.Join(", ", path.Select(arc => Number(arc.ResidualCapacity)))}) = {Number(bottleneck)}.");
             foreach (var arc in path)
             {
+                var previous = arc.Edge.Flow;
                 if (arc.IsForward)
                 {
                     arc.Edge.Flow += bottleneck;
@@ -181,6 +376,10 @@ public sealed class GraphAlgorithmsService
                 {
                     arc.Edge.Flow -= bottleneck;
                 }
+                var from = adapter.GetNode(arc.Edge.SourceId).Label;
+                var to = adapter.GetNode(arc.Edge.TargetId).Label;
+                var operation = arc.IsForward ? "+" : "−";
+                searchDetails.Add($"Поток на {from} → {to}: {Number(previous)} {operation} {Number(bottleneck)} = {Number(arc.Edge.Flow)}.");
             }
 
             totalFlow += bottleneck;
@@ -188,6 +387,7 @@ public sealed class GraphAlgorithmsService
             {
                 throw new InvalidOperationException("The maximum flow exceeds the supported numeric range.");
             }
+            searchDetails.Add($"Суммарный поток после увеличения: {Number(totalFlow)}.");
 
             var activeNodes = new HashSet<Guid> { sourceId };
             foreach (var arc in path)
@@ -211,21 +411,13 @@ public sealed class GraphAlgorithmsService
                 reachable,
                 activeEdges,
                 selectedEdges,
-                edgeFlows: SnapshotFlows(graph)));
+                edgeFlows: SnapshotFlows(graph),
+                details: searchDetails));
         }
-
-        steps.Add(CreateStep(
-            "Увеличивающих путей больше нет.",
-            [],
-            finalReachable,
-            [],
-            graph.Edges.Where(edge => edge.Flow > 0).Select(edge => edge.Id),
-            string.Join(", ", OrderByLabel(finalReachable, adapter).Select(id => adapter.GetNode(id).Label)),
-            SnapshotFlows(graph)));
 
         return new AlgorithmResult(
             steps.AsReadOnly(),
-            $"Максимальный поток: {totalFlow.ToString("R", CultureInfo.InvariantCulture)}.",
+            totalFlow == 0 ? "Нет маршрута" : $"Максимальный поток: {totalFlow.ToString("R", CultureInfo.InvariantCulture)}.",
             Array.Empty<Guid>(),
             totalFlow);
     }
@@ -260,6 +452,10 @@ public sealed class GraphAlgorithmsService
 
         foreach (var edge in orderedEdges)
         {
+            var source = adapter.GetNode(edge.SourceId).Label;
+            var target = adapter.GetNode(edge.TargetId).Label;
+            var sourceComponent = adapter.GetNode(disjointSet.Find(edge.SourceId)).Label;
+            var targetComponent = adapter.GetNode(disjointSet.Find(edge.TargetId)).Label;
             var included = disjointSet.Union(edge.SourceId, edge.TargetId);
             if (included)
             {
@@ -275,12 +471,27 @@ public sealed class GraphAlgorithmsService
 
             steps.Add(CreateStep(
                 included
-                    ? $"Добавлено ребро {adapter.GetNode(edge.SourceId).Label} — {adapter.GetNode(edge.TargetId).Label}."
-                    : $"Пропущено ребро {adapter.GetNode(edge.SourceId).Label} — {adapter.GetNode(edge.TargetId).Label}: оно образует цикл.",
+                    ? $"Добавлено ребро {source} — {target}."
+                    : $"Пропущено ребро {source} — {target}: оно образует цикл.",
                 [edge.SourceId, edge.TargetId],
                 visitedNodes,
                 [edge.Id],
-                selectedEdges));
+                selectedEdges,
+                details:
+                [
+                    $"Рассматривается следующее ребро по возрастанию веса: {source} — {target}, вес {Number(edge.Weight)}.",
+                    $"До проверки {source} входит в компоненту с представителем {sourceComponent}, {target} — с представителем {targetComponent}.",
+                    included ? "Компоненты различаются, ребро объединяет их." : "Концы уже в одной компоненте, ребро замкнуло бы цикл.",
+                    $"Компонент осталось: {disjointSet.ComponentCount}. Суммарный вес: {Number(totalWeight)}."
+                ]));
+        }
+
+        var isolated = OrderByLabel(graph.Nodes.Select(node => node.Id).Where(id => !visitedNodes.Contains(id)), adapter)
+            .ToArray();
+        if (isolated.Length > 0)
+        {
+            steps.Add(CreateStep("Вершины без рёбер остова.", isolated, visitedNodes, [], selectedEdges,
+                details: [$"Каждая из этих вершин образует отдельную компоненту: {NodeLabels(isolated, adapter)}."]));
         }
 
         var isForest = graph.Nodes.Count > 0 && disjointSet.ComponentCount > 1;
@@ -289,6 +500,90 @@ public sealed class GraphAlgorithmsService
             : $"Минимальное остовное дерево: {selectedEdges.Count} рёбер; вес: {totalWeight.ToString("R", CultureInfo.InvariantCulture)}.";
 
         return new AlgorithmResult(steps.AsReadOnly(), summary, Array.Empty<Guid>(), totalWeight);
+    }
+
+    public AlgorithmResult Prim(GraphModel graph)
+    {
+        var adapter = GraphAdapter.Create(graph);
+        if (graph.IsDirected || graph.Edges.Any(edge => !double.IsFinite(edge.Weight)))
+        {
+            throw new ArgumentException("Prim requires an undirected graph with finite weights.", nameof(graph));
+        }
+
+        var visited = new HashSet<Guid>();
+        var selected = new HashSet<Guid>();
+        var steps = new List<AlgorithmStep>();
+        var frontier = new PriorityQueue<(Guid Source, Guid Target, GraphEdge Edge), (double Weight, Guid Id)>();
+        var components = 0;
+        var total = 0d;
+
+        void EnqueueNeighbors(Guid source, List<string> details)
+        {
+            var name = adapter.GetNode(source).Label;
+            var hasNeighbors = false;
+            foreach (var (target, edge) in adapter.GetNeighbors(source))
+            {
+                hasNeighbors = true;
+                var connection = $"{name} — {adapter.GetNode(target).Label} (вес {Number(edge.Weight)})";
+                if (visited.Contains(target))
+                {
+                    details.Add($"{connection}: сосед уже включён в остов.");
+                }
+                else
+                {
+                    frontier.Enqueue((source, target, edge), (edge.Weight, edge.Id));
+                    details.Add($"{connection}: добавлено в очередь рёбер по весу.");
+                }
+            }
+            if (!hasNeighbors)
+                details.Add($"У {name} нет соседей.");
+        }
+
+        foreach (var root in OrderByLabel(graph.Nodes.Select(node => node.Id), adapter))
+        {
+            if (!visited.Add(root))
+            {
+                continue;
+            }
+
+            components++;
+            var rootName = adapter.GetNode(root).Label;
+            var initialDetails = new List<string> { $"{rootName} ещё не входит в остов и выбрана началом новой компоненты." };
+            EnqueueNeighbors(root, initialDetails);
+            steps.Add(CreateStep($"Начало компоненты: {rootName}.", [root], visited, [], selected,
+                details: initialDetails));
+            while (frontier.TryDequeue(out var candidate, out _))
+            {
+                var (source, target, edge) = candidate;
+                var from = adapter.GetNode(source).Label;
+                var to = adapter.GetNode(target).Label;
+                var details = new List<string> { $"Из очереди взято ребро {from} — {to} с наименьшим весом {Number(edge.Weight)}." };
+                if (!visited.Add(target))
+                {
+                    details.Add($"{to} уже в остове. Добавление ребра замкнуло бы цикл.");
+                    steps.Add(CreateStep($"Ребро {from} — {to} пропущено.",
+                        [source, target], visited, [edge.Id], selected, details: details));
+                    continue;
+                }
+
+                selected.Add(edge.Id);
+                total += edge.Weight;
+                if (!double.IsFinite(total))
+                {
+                    throw new InvalidOperationException("The spanning tree exceeds the supported numeric range.");
+                }
+
+                details.Add($"{to} добавлена в остов через {from}. Суммарный вес: {Number(total)}.");
+                EnqueueNeighbors(target, details);
+                steps.Add(CreateStep(
+                    $"Добавлено ребро {from} — {to}.",
+                    [source, target], visited, [edge.Id], selected, details: details));
+            }
+        }
+
+        var kind = components > 1 ? $"Минимальный остовный лес (компонент: {components})" : "Минимальное остовное дерево";
+        var summary = $"{kind}: {selected.Count} рёбер; вес: {total.ToString("R", CultureInfo.InvariantCulture)}.";
+        return new AlgorithmResult(steps.AsReadOnly(), summary, Array.Empty<Guid>(), total);
     }
 
     private static IReadOnlyList<AlgorithmStep> BreadthFirst(GraphAdapter adapter, Guid startId)
@@ -304,23 +599,34 @@ public sealed class GraphAlgorithmsService
         while (frontier.TryDequeue(out var currentId))
         {
             visited.Add(currentId);
+            var details = new List<string>();
+            var name = adapter.GetNode(currentId).Label;
             foreach (var (targetId, edge) in adapter.GetNeighbors(currentId))
             {
+                var target = adapter.GetNode(targetId).Label;
                 if (discovered.Add(targetId))
                 {
                     selectedEdges.Add(edge.Id);
                     arrivalEdges[targetId] = edge.Id;
                     frontier.Enqueue(targetId);
+                    details.Add($"{name} → {target}: вершина обнаружена и добавлена в конец очереди.");
                 }
+                else
+                    details.Add($"{name} → {target}: " + (visited.Contains(targetId)
+                        ? "вершина уже обработана." : "вершина уже стоит в очереди."));
             }
 
+            if (details.Count == 0)
+                details.Add("Доступных соседей нет.");
+            details.Insert(0, $"{name} взята из начала очереди.");
             steps.Add(CreateStep(
-                $"Обработана вершина {adapter.GetNode(currentId).Label}.",
+                $"Обработана вершина {name}.",
                 [currentId],
                 visited,
                 arrivalEdges.TryGetValue(currentId, out var edgeId) ? [edgeId] : [],
                 selectedEdges,
-                string.Join(", ", frontier.Select(id => adapter.GetNode(id).Label))));
+                $"Очередь (первый — следующий): {OrEmpty(NodeLabels(frontier, adapter))}",
+                details: details));
         }
 
         return steps.AsReadOnly();
@@ -329,35 +635,50 @@ public sealed class GraphAlgorithmsService
     private static IReadOnlyList<AlgorithmStep> DepthFirst(GraphAdapter adapter, Guid startId)
     {
         var steps = new List<AlgorithmStep>();
-        var discovered = new HashSet<Guid> { startId };
         var visited = new HashSet<Guid>();
         var selectedEdges = new HashSet<Guid>();
-        var arrivalEdges = new Dictionary<Guid, Guid>();
-        var frontier = new Stack<Guid>();
-        frontier.Push(startId);
+        var frontier = new Stack<(Guid NodeId, Guid? ArrivalEdge)>();
+        frontier.Push((startId, null));
 
-        while (frontier.TryPop(out var currentId))
+        while (frontier.TryPop(out var entry))
         {
-            visited.Add(currentId);
-            foreach (var (targetId, edge) in adapter.GetNeighbors(currentId).Reverse())
+            var (currentId, arrivalEdge) = entry;
+            if (!visited.Add(currentId))
             {
-                if (!discovered.Add(targetId))
-                {
-                    continue;
-                }
-
-                selectedEdges.Add(edge.Id);
-                arrivalEdges[targetId] = edge.Id;
-                frontier.Push(targetId);
+                continue;
             }
 
+            if (arrivalEdge is { } edgeId)
+            {
+                selectedEdges.Add(edgeId);
+            }
+
+            var name = adapter.GetNode(currentId).Label;
+            var details = new List<string>();
+            foreach (var (targetId, edge) in adapter.GetNeighbors(currentId).Reverse())
+            {
+                var target = adapter.GetNode(targetId).Label;
+                if (!visited.Contains(targetId))
+                {
+                    frontier.Push((targetId, edge.Id));
+                    details.Add($"{name} → {target}: переход помещён в стек.");
+                }
+                else
+                    details.Add($"{name} → {target}: вершина уже обработана.");
+            }
+
+            if (details.Count == 0)
+                details.Add("Доступных соседей нет.");
+            details.Insert(0, $"{name} взята с вершины стека. Соседи добавляются в обратном порядке обхода.");
+            var pending = frontier.Select(item => item.NodeId).Where(id => !visited.Contains(id)).Distinct();
             steps.Add(CreateStep(
-                $"Обработана вершина {adapter.GetNode(currentId).Label}.",
+                $"Обработана вершина {name}.",
                 [currentId],
                 visited,
-                arrivalEdges.TryGetValue(currentId, out var edgeId) ? [edgeId] : [],
+                arrivalEdge is { } incoming ? [incoming] : [],
                 selectedEdges,
-                string.Join(", ", frontier.Reverse().Select(id => adapter.GetNode(id).Label))));
+                $"Стек (с вершины, без повторов): {OrEmpty(NodeLabels(pending, adapter))}",
+                details: details));
         }
 
         return steps.AsReadOnly();
@@ -368,6 +689,7 @@ public sealed class GraphAlgorithmsService
         GraphAdapter adapter,
         Guid sourceId,
         Guid sinkId,
+        List<string> details,
         out Dictionary<Guid, ResidualArc> parents,
         out HashSet<Guid> reachable)
     {
@@ -378,28 +700,49 @@ public sealed class GraphAlgorithmsService
 
         while (frontier.TryDequeue(out var currentId))
         {
+            var current = adapter.GetNode(currentId).Label;
+            details.Add($"Из очереди взята вершина {current}.");
             var arcs = graph.Edges
                 .SelectMany(edge => ResidualArcsFrom(edge, currentId))
-                .Where(arc => arc.ResidualCapacity > 0)
                 .OrderBy(arc => adapter.GetNode(arc.ToId).Label, StringComparer.Ordinal)
                 .ThenBy(arc => arc.ToId)
-                .ThenBy(arc => arc.Edge.Id);
+                .ThenBy(arc => arc.Edge.Id)
+                .ToArray();
+
+            if (arcs.Length == 0)
+                details.Add($"У {current} нет остаточных переходов.");
 
             foreach (var arc in arcs)
             {
+                var target = adapter.GetNode(arc.ToId).Label;
+                var calculation = arc.IsForward
+                    ? $"прямая, остаток {Number(arc.Edge.Capacity)} − {Number(arc.Edge.Flow)} = {Number(arc.ResidualCapacity)}"
+                    : $"обратная, остаток равен текущему потоку {Number(arc.ResidualCapacity)}";
+                var transition = $"{current} → {target} ({calculation})";
+                if (arc.ResidualCapacity <= 0)
+                {
+                    details.Add($"{transition}: остаток равен нулю, переход пропущен.");
+                    continue;
+                }
+
                 if (!reachable.Add(arc.ToId))
                 {
+                    details.Add($"{transition}: вершина уже обнаружена.");
                     continue;
                 }
 
                 parents.Add(arc.ToId, arc);
                 if (arc.ToId == sinkId)
                 {
+                    details.Add($"{transition}: сток найден.");
                     return true;
                 }
 
                 frontier.Enqueue(arc.ToId);
+                details.Add($"{transition}: вершина добавлена в очередь.");
             }
+
+            details.Add($"Очередь: {OrEmpty(NodeLabels(frontier, adapter))}.");
         }
 
         return false;
@@ -443,7 +786,19 @@ public sealed class GraphAlgorithmsService
             .Where(entry => !visited.Contains(entry.Key) && double.IsFinite(entry.Value))
             .OrderBy(entry => entry.Value)
             .ThenBy(entry => adapter.GetNode(entry.Key).Label, StringComparer.Ordinal)
-            .Select(entry => $"{adapter.GetNode(entry.Key).Label} ({entry.Value.ToString("R", CultureInfo.InvariantCulture)})"));
+            .Select(entry => $"{adapter.GetNode(entry.Key).Label} ({Number(entry.Value)})"));
+
+    private static string Number(double value) => double.IsPositiveInfinity(value)
+        ? "∞" : value.ToString("R", CultureInfo.CurrentCulture);
+
+    private static string OrEmpty(string value) => value.Length == 0 ? "пусто" : value;
+
+    private static string DescribeRelaxation(string source, string target,
+        double distance, double weight, double candidate, double previous) =>
+        $"{source} → {target}: {Number(distance)} + ({Number(weight)}) = {Number(candidate)}, прежде {Number(previous)}";
+
+    private static string NodeLabels(IEnumerable<Guid> ids, GraphAdapter adapter) =>
+        string.Join(", ", ids.Select(id => adapter.GetNode(id).Label));
 
     private static IEnumerable<Guid> OrderByLabel(IEnumerable<Guid> ids, GraphAdapter adapter) =>
         ids.OrderBy(id => adapter.GetNode(id).Label, StringComparer.Ordinal).ThenBy(id => id);
@@ -463,7 +818,8 @@ public sealed class GraphAlgorithmsService
         IEnumerable<Guid> activeEdges,
         IEnumerable<Guid> selectedEdges,
         string frontier = "",
-        IReadOnlyDictionary<Guid, double>? edgeFlows = null) =>
+        IReadOnlyDictionary<Guid, double>? edgeFlows = null,
+        IEnumerable<string>? details = null) =>
         new(
             description,
             activeNodes.ToFrozenSet(),
@@ -471,7 +827,8 @@ public sealed class GraphAlgorithmsService
             activeEdges.ToFrozenSet(),
             selectedEdges.ToFrozenSet(),
             frontier,
-            edgeFlows);
+            edgeFlows,
+            details is null ? "" : string.Join(Environment.NewLine, details));
 
     private static IReadOnlyDictionary<Guid, double> SnapshotFlows(GraphModel graph) =>
         graph.Edges.ToFrozenDictionary(edge => edge.Id, edge => edge.Flow);
@@ -523,7 +880,7 @@ public sealed class GraphAlgorithmsService
             return true;
         }
 
-        private Guid Find(Guid id)
+        public Guid Find(Guid id)
         {
             if (_parents[id] != id)
             {

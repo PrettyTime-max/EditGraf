@@ -88,12 +88,16 @@ public sealed class GraphAlgorithmsServiceTests
     }
 
     [Fact]
-    public void MaximumFlow_RejectsEqualSourceAndSink()
+    public void MaximumFlow_ReturnsZeroWhenSourceAndSinkCoincideEvenWithSelfLoop()
     {
-        var graph = CreateGraph(isDirected: true, Array.Empty<(string Source, string Target, double Weight)>());
+        var graph = CreateGraph(("A", "A", 5d));
+        graph.Edges.Single().Flow = 3;
 
-        Assert.Throws<ArgumentException>(() =>
-            _algorithms.MaximumFlow(graph, Id(graph, "A"), Id(graph, "A")));
+        var result = _algorithms.MaximumFlow(graph, Id(graph, "A"), Id(graph, "A"));
+
+        Assert.Equal(0d, result.Value);
+        Assert.Equal(0d, graph.Edges.Single().Flow);
+        Assert.Equal("Максимальный поток: 0.", result.Summary);
     }
 
     [Fact]

@@ -16,4 +16,8 @@
     <PackageReference Include="QuikGraph.MSAGL" Version="2.5.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Update="Graphs/*.csv" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

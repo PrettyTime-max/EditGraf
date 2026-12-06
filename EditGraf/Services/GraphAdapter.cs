@@ -26,7 +26,7 @@ internal sealed class GraphAdapter
         ArgumentNullException.ThrowIfNull(model.Nodes);
         ArgumentNullException.ThrowIfNull(model.Edges);
 
-        var graph = new BidirectionalGraph<Guid, Edge<Guid>>(false);
+        var graph = new BidirectionalGraph<Guid, Edge<Guid>>(allowParallelEdges: false);
         var nodes = new Dictionary<Guid, GraphNode>();
 
         foreach (var node in model.Nodes)
@@ -56,9 +56,7 @@ internal sealed class GraphAdapter
             }
 
             var pair = model.IsDirected || modelEdge.SourceId.CompareTo(modelEdge.TargetId) <= 0
-                ? (modelEdge.SourceId, modelEdge.TargetId)
-                : (modelEdge.TargetId, modelEdge.SourceId);
-
+                ? (modelEdge.SourceId, modelEdge.TargetId) : (modelEdge.TargetId, modelEdge.SourceId);
             if (!endpointPairs.Add(pair))
             {
                 throw new ArgumentException("The graph contains duplicate parallel edges.", nameof(model));

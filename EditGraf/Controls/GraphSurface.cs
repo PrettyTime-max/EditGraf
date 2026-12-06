@@ -32,6 +32,7 @@ public sealed class GraphSurface : Control
     public IReadOnlySet<Guid> HighlightedPathEdges { get; set; } = new HashSet<Guid>();
     public bool PathHighlightActive { get; set; }
     public bool ShowCapacities { get; set; }
+    public bool ShowEdgeLabels { get; set; } = true;
 
     private EditorMode _mode;
 
@@ -235,20 +236,13 @@ public sealed class GraphSurface : Control
             return;
         }
 
-        var sourcePoint = new Point(source.X, source.Y);
-        var targetPoint = new Point(target.X, target.Y);
-        var direction = targetPoint - sourcePoint;
-        var length = Math.Sqrt(direction.X * direction.X + direction.Y * direction.Y);
-        if (length < double.Epsilon)
+        if (GetEdgeSegment(edge, source, target) is not { } segment)
         {
             return;
         }
 
-        var unit = direction / length;
+        var (start, end, unit) = segment;
         var perpendicular = new Vector(-unit.Y, unit.X);
-        var offset = GetParallelOffset(edge, perpendicular);
-        var start = sourcePoint + unit * NodeRadius + offset;
-        var end = targetPoint - unit * NodeRadius + offset;
         var color = EdgeColor(edge);
         var pen = new Pen(color, EdgeWidth(edge));
         context.DrawLine(pen, start, end);
@@ -290,6 +284,11 @@ public sealed class GraphSurface : Control
 
     private void DrawEdgeLabel(DrawingContext context, GraphEdge edge, Point center)
     {
+        if (!ShowEdgeLabels)
+        {
+            return;
+        }
+
         var text = ShowCapacities
             ? Step?.EdgeFlows is { } edgeFlows && edgeFlows.TryGetValue(edge.Id, out var flow)
                 ? $"поток {Format(flow)}/{Format(edge.Capacity)}"
@@ -389,6 +388,8 @@ public sealed class GraphSurface : Control
 
     private GraphEdge? HitTestEdge(Point point)
     {
+        GraphEdge? closest = null;
+        var bestDistance = 8d;
         foreach (var edge in Graph.Edges.AsEnumerable().Reverse())
         {
             var source = Graph.Nodes.FirstOrDefault(node => node.Id == edge.SourceId);
@@ -410,24 +411,40 @@ public sealed class GraphSurface : Control
                 continue;
             }
 
-            if (DistanceToSegment(point, new Point(source.X, source.Y), new Point(target.X, target.Y)) <= 8)
+            if (GetEdgeSegment(edge, source, target) is not { } segment)
             {
-                return edge;
+                continue;
+            }
+
+            var distance = DistanceToSegment(point, segment.Start, segment.End);
+            if (distance < bestDistance)
+            {
+                closest = edge;
+                bestDistance = distance;
             }
         }
 
-        return null;
+        return closest;
     }
 
-    private Vector GetParallelOffset(GraphEdge edge, Vector perpendicular)
+    private (Point Start, Point End, Vector Unit)? GetEdgeSegment(
+        GraphEdge edge, GraphNode source, GraphNode target)
     {
-        if (!Graph.IsDirected || !Graph.Edges.Any(other =>
-                other.SourceId == edge.TargetId && other.TargetId == edge.SourceId))
+        var sourcePoint = new Point(source.X, source.Y);
+        var targetPoint = new Point(target.X, target.Y);
+        var direction = targetPoint - sourcePoint;
+        var length = Math.Sqrt(direction.X * direction.X + direction.Y * direction.Y);
+        if (length <= 2 * NodeRadius)
         {
-            return default;
+            return null;
         }
 
-        return perpendicular * 7;
+        var unit = direction / length;
+        // Each direction owns the half nearest its arrow, for both painting and selection.
+        var hasReturnArc = Graph.IsDirected && Graph.Edges.Any(other =>
+            other.SourceId == edge.TargetId && other.TargetId == edge.SourceId);
+        var start = hasReturnArc ? sourcePoint + direction / 2 : sourcePoint + unit * NodeRadius;
+        return (start, targetPoint - unit * NodeRadius, unit);
     }
 
     private static double DistanceToSegment(Point point, Point start, Point end)

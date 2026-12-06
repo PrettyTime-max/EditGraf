@@ -7,4 +7,5 @@ public sealed record AlgorithmStep(
     IReadOnlySet<Guid> ActiveEdges,
     IReadOnlySet<Guid> SelectedEdges,
     string Frontier = "",
-    IReadOnlyDictionary<Guid, double>? EdgeFlows = null);
+    IReadOnlyDictionary<Guid, double>? EdgeFlows = null,
+    string Details = "");

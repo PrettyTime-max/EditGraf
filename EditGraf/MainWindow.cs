@@ -1,8 +1,10 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
@@ -16,12 +18,7 @@ namespace EditGraf;
 
 public sealed class MainWindow : Window
 {
-    private static readonly FilePickerFileType JsonFileType = new("Граф EditGraf (*.json)")
-    {
-        Patterns = ["*.json"]
-    };
-
-    private static readonly FilePickerFileType CsvFileType = new("Матрица смежности (*.csv)")
+    private static readonly FilePickerFileType CsvFileType = new("Файлы CSV (*.csv)")
     {
         Patterns = ["*.csv"]
     };
@@ -36,13 +33,29 @@ public sealed class MainWindow : Window
     private readonly ComboBox _algorithmCombo = new();
     private readonly ComboBox _startCombo = new();
     private readonly ComboBox _endCombo = new();
-    private readonly ComboBox _speedCombo = new();
+    private readonly Slider _speedSlider = new()
+    {
+        Minimum = 0.5,
+        Maximum = 2,
+        Value = 1,
+        TickFrequency = 0.25,
+        SmallChange = 0.25,
+        LargeChange = 0.5,
+        IsSnapToTickEnabled = true
+    };
     private readonly StackPanel _propertiesPanel = new();
     private readonly ListBox _logList = new();
     private readonly Dictionary<EditorMode, Button> _toolButtons = [];
     private readonly TextBlock _statusText = new();
     private readonly TextBlock _stepText = new();
-    private readonly TextBlock _frontierText = new();
+    private readonly TextBlock _stepDetails = MakeText("");
+    private readonly RowDefinition _stepDetailsRow = new(new GridLength(0));
+    private readonly ScrollViewer _stepDetailsView = new()
+    {
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        IsVisible = false
+    };
     private readonly TextBlock _selectionText = new();
     private readonly Button _playButton = new() { Content = "▶  Запустить" };
     private readonly StackPanel _endPickerRow = new() { Spacing = 7 };
@@ -62,6 +75,10 @@ public sealed class MainWindow : Window
     private bool _markerStarted;
     private double _stepElapsed;
     private double _markerElapsed;
+    private long _graphRevision;
+    private long _savedRevision;
+    private bool _fileActionPending;
+    private bool _closeConfirmed;
 
     public MainWindow()
     {
@@ -81,6 +98,8 @@ public sealed class MainWindow : Window
         _surface.NodeMoved += OnNodeMoved;
         _timer.Tick += (_, _) => PlaybackTick();
         AddHandler(KeyDownEvent, OnPlaybackShortcut, RoutingStrategies.Tunnel);
+        Closing += OnWindowClosing;
+        Closed += (_, _) => _timer.Stop();
 
         _graphModeCombo.ItemsSource = new[] { "Ориентированный", "Неориентированный" };
         _graphModeCombo.SelectedIndex = 0;
@@ -91,8 +110,10 @@ public sealed class MainWindow : Window
             "Обход в ширину (BFS)",
             "Обход в глубину (DFS)",
             "Кратчайший путь (Дейкстра)",
+            "Кратчайший путь (Беллман — Форд)",
             "Максимальный поток (Эдмондс — Карп)",
-            "Минимальное остовное дерево (Краскал)"
+            "Минимальное остовное дерево (Краскал)",
+            "Минимальное остовное дерево (Прим)"
         };
         _algorithmCombo.SelectedIndex = 0;
         _algorithmCombo.SelectionChanged += (_, _) =>
@@ -103,9 +124,7 @@ public sealed class MainWindow : Window
         _startCombo.SelectionChanged += (_, _) => InvalidateAlgorithmRun();
         _endCombo.SelectionChanged += (_, _) => InvalidateAlgorithmRun();
 
-        _speedCombo.ItemsSource = new[] { "0,5×", "1×", "1,5×", "2×" };
-        _speedCombo.SelectedIndex = 1;
-        foreach (var combo in new[] { _graphModeCombo, _algorithmCombo, _startCombo, _endCombo, _speedCombo })
+        foreach (var combo in new[] { _graphModeCombo, _algorithmCombo, _startCombo, _endCombo })
         {
             combo.Background = Brush.Parse("#FFFFFF");
             combo.Foreground = Brush.Parse("#1E293B");
@@ -241,11 +260,8 @@ public sealed class MainWindow : Window
             VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center
         };
         actions.Children.Add(CreateButton("Новый", NewGraph, primary: true));
-        actions.Children.Add(CreateButton("Открыть JSON", OpenJsonAsync));
-        actions.Children.Add(CreateButton("Сохранить JSON", SaveJsonAsync));
+        actions.Children.Add(CreateButton("Сохранить граф", SaveGraph));
         actions.Children.Add(CreateButton("Импорт CSV", ImportCsvAsync));
-        actions.Children.Add(CreateButton("Экспорт CSV", ExportCsvAsync));
-        actions.Children.Add(CreateButton("Сохранить MST", SaveMstAsync));
 
         var actionRow = new StackPanel
         {
@@ -263,6 +279,9 @@ public sealed class MainWindow : Window
             Margin = new Thickness(14, 0, 14, 8)
         };
         optionsRow.Children.Add(CreateCaptionedControl("Тип графа", _graphModeCombo, 190));
+        var tablesButton = CreateButton("Таблицы графа", ShowTablesWindow);
+        tablesButton.VerticalAlignment = Avalonia.Layout.VerticalAlignment.Bottom;
+        optionsRow.Children.Add(tablesButton);
         var content = new StackPanel { Spacing = 0 };
         content.Children.Add(actionRow);
         content.Children.Add(optionsRow);
@@ -286,7 +305,6 @@ public sealed class MainWindow : Window
         tools.Children.Add(CreateToolButton("Добавить вершину", EditorMode.AddNode));
         tools.Children.Add(CreateToolButton("Создать ребро", EditorMode.AddEdge));
         tools.Children.Add(CreateToolButton("Удалить элемент", EditorMode.Delete));
-        tools.Children.Add(CreateButton("Таблицы смежности и инцидентности", ShowTablesWindow));
         content.Children.Add(CreateSection(
             "ИНСТРУМЕНТЫ",
             tools));
@@ -380,13 +398,15 @@ public sealed class MainWindow : Window
         playback.Children.Add(CreateButton("↺", ResetPlayback));
         algorithmContent.Children.Add(playback);
         algorithmContent.Children.Add(MakeText("Пробел — запуск/пауза · ← / → — шаги"));
-        algorithmContent.Children.Add(CreateCaptionedControl("Скорость", _speedCombo, 100));
+        var speedLabel = MakeText("");
+        void UpdateSpeedLabel() => speedLabel.Text = $"Скорость: {_speedSlider.Value:0.##}×";
+        UpdateSpeedLabel();
+        _speedSlider.ValueChanged += (_, _) => UpdateSpeedLabel();
+        AutomationProperties.SetName(_speedSlider, "Скорость воспроизведения");
+        algorithmContent.Children.Add(new StackPanel { Children = { speedLabel, _speedSlider } });
         _stepText.TextWrapping = Avalonia.Media.TextWrapping.Wrap;
         _stepText.Foreground = Brush.Parse("#1E293B");
-        _frontierText.TextWrapping = Avalonia.Media.TextWrapping.Wrap;
-        _frontierText.Foreground = Brush.Parse("#475569");
         algorithmContent.Children.Add(_stepText);
-        algorithmContent.Children.Add(_frontierText);
 
         var algorithmPanel = new Border
         {
@@ -398,18 +418,30 @@ public sealed class MainWindow : Window
             Child = algorithmContent
         };
         _logList.Background = Brush.Parse("#FFFFFF");
+        _logList.ItemsSource = _logItems;
+        _logList.ItemTemplate = new FuncDataTemplate<string>((entry, _) => MakeText(entry ?? ""));
+        _logList.SelectionChanged += OnLogStepSelected;
+        _stepDetailsView.Content = new Border
+        {
+            Background = Brush.Parse("#F3F6FB"),
+            Padding = new Thickness(8),
+            Child = _stepDetails
+        };
         var stepsContent = new Grid
         {
             RowDefinitions =
             {
                 new RowDefinition(GridLength.Auto),
-                new RowDefinition(GridLength.Star)
+                new RowDefinition(new GridLength(2, GridUnitType.Star)),
+                _stepDetailsRow
             },
             RowSpacing = 8
         };
         stepsContent.Children.Add(MakeText("ХОД АЛГОРИТМА", true));
         Grid.SetRow(_logList, 1);
         stepsContent.Children.Add(_logList);
+        Grid.SetRow(_stepDetailsView, 2);
+        stepsContent.Children.Add(_stepDetailsView);
         var stepsPanel = new Border
         {
             Background = Brush.Parse("#FFFFFF"),
@@ -441,24 +473,19 @@ public sealed class MainWindow : Window
 
     private void OnGraphModeChanged(object? sender, SelectionChangedEventArgs e)
     {
+        if (_graphModeCombo.SelectedIndex < 0)
+        {
+            return;
+        }
+
         var wantsDirected = _graphModeCombo.SelectedIndex == 0;
         if (wantsDirected == _graph.IsDirected)
         {
             return;
         }
 
-        if (!wantsDirected && _graph.Edges.Any(edge =>
-                edge.SourceId != edge.TargetId
-                && _graph.Edges.Any(other =>
-                    other.SourceId == edge.TargetId && other.TargetId == edge.SourceId)))
-        {
-            _graphModeCombo.SelectedIndex = 0;
-            SetStatus("Нельзя отключить направления: найдены встречные рёбра между одной парой вершин.", true);
-            return;
-        }
-
-        _graph.IsDirected = wantsDirected;
-        ModelChanged("Тип графа изменён.");
+        _graph.ChangeDirection(wantsDirected);
+        ModelChanged("Тип графа изменён.", clearFlows: false);
     }
 
     private void OnNodeSelected(GraphNode node)
@@ -525,7 +552,7 @@ public sealed class MainWindow : Window
 
         var edge = new GraphEdge { SourceId = source.Id, TargetId = target.Id };
         _graph.Edges.Add(edge);
-        ModelChanged($"Добавлено ребро {source.Label} → {target.Label}.");
+        ModelChanged($"Добавлено ребро {source.Label}{EdgeSeparator}{target.Label}.");
     }
 
     private void OnNodeMoved(GraphNode node)
@@ -536,123 +563,211 @@ public sealed class MainWindow : Window
         UpdateSelectionText();
     }
 
-    private void NewGraph()
+    private async void NewGraph() => await WithFileActionAsync(async () =>
     {
-        _graph = new GraphModel();
-        _nextNodeNumber = 1;
+        if (await ConfirmGraphReplacementAsync())
+        {
+            ReplaceGraph(new GraphModel(), "Создан пустой ориентированный граф.");
+        }
+    });
+
+    private void ReplaceGraph(GraphModel graph, string message, bool needsSave = false)
+    {
+        _graph = graph;
+        _nextNodeNumber = graph.Nodes.Count + 1;
         _selectedNode = null;
         _selectedEdge = null;
         _surface.Graph = _graph;
-        _graphModeCombo.SelectedIndex = 0;
+        _graphModeCombo.SelectedIndex = graph.IsDirected ? 0 : 1;
         SetEditorMode(EditorMode.Select);
-        ModelChanged("Создан пустой ориентированный граф.");
+        ModelChanged(message, clearFlows: false);
+        if (!needsSave)
+        {
+            _savedRevision = _graphRevision;
+        }
     }
 
-    private async void OpenJsonAsync()
+    private async void SaveGraph() => await WithFileActionAsync(async () => { await SaveGraphCsvAsync(); });
+
+    private async Task<bool> SaveGraphCsvAsync()
     {
         try
         {
-            var files = await GetStorageProvider().OpenFilePickerAsync(new FilePickerOpenOptions
+            var format = await ChooseMatrixAsync();
+            if (format is null)
+                return false;
+            var file = await PickCsvSaveFileAsync("Сохранить матрицу графа", format.Value ? "incidence.csv" : "adjacency.csv");
+            if (file is null)
             {
-                Title = "Открыть граф JSON",
+                return false;
+            }
+
+            var revision = _graphRevision;
+            await File.WriteAllTextAsync(GetCsvPath(file), _files.ExportMatrixCsv(_graph, format.Value), new System.Text.UTF8Encoding(true));
+            _savedRevision = revision;
+            SetStatus($"Граф сохранён: {file.Name}");
+            return _savedRevision == _graphRevision;
+        }
+        catch
+        {
+            SetStatus("Не удалось сохранить граф. Проверьте расширение .csv, путь и права доступа.", true);
+            return false;
+        }
+    }
+
+    private async void ImportCsvAsync() => await WithFileActionAsync(async () =>
+    {
+        try
+        {
+            var storage = GetStorageProvider();
+            var sampleFolder = Path.Combine(AppContext.BaseDirectory, "Graphs");
+            using var startFolder = Directory.Exists(sampleFolder)
+                ? await storage.TryGetFolderFromPathAsync(sampleFolder)
+                : null;
+            var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Импортировать граф CSV",
                 AllowMultiple = false,
-                FileTypeFilter = [JsonFileType]
+                FileTypeFilter = [CsvFileType],
+                SuggestedStartLocation = startFolder
             });
             if (files.Count == 0)
             {
                 return;
             }
 
-            var graph = await _files.LoadJsonAsync(files[0].Path.LocalPath);
+            using var file = files[0];
+            var text = await File.ReadAllTextAsync(GetCsvPath(file));
+            var graph = _files.ImportAdjacencyCsv(text);
             if (graph.Nodes.Count > 0 && graph.Nodes.All(node => node.X == 0 && node.Y == 0))
             {
                 _layout.Apply(graph);
             }
 
-            _graph = graph;
-            _nextNodeNumber = _graph.Nodes.Count + 1;
-            _surface.Graph = _graph;
-            _graphModeCombo.SelectedIndex = _graph.IsDirected ? 0 : 1;
-            _selectedNode = null;
-            _selectedEdge = null;
-            SetEditorMode(EditorMode.Select);
-            ModelChanged($"Открыт JSON-граф: вершин {_graph.Nodes.Count}, рёбер {_graph.Edges.Count}.", clearFlows: false);
-        }
-        catch
-        {
-            SetStatus("Не удалось открыть JSON-файл. Проверьте формат файла и права доступа.", true);
-        }
-    }
-
-    private async void SaveJsonAsync()
-    {
-        try
-        {
-            var file = await GetStorageProvider().SaveFilePickerAsync(new FilePickerSaveOptions
+            if (await ConfirmGraphReplacementAsync())
             {
-                Title = "Сохранить граф JSON",
-                SuggestedFileName = "graph.json",
-                DefaultExtension = "json",
-                FileTypeChoices = [JsonFileType]
-            });
-            if (file is null)
-            {
-                return;
+                ReplaceGraph(graph, $"Импорт CSV завершён: вершин {graph.Nodes.Count}, рёбер {graph.Edges.Count}.", needsSave: true);
             }
-
-            await _files.SaveJsonAsync(file.Path.LocalPath, _graph);
-            SetStatus($"Граф сохранён: {file.Name}");
-        }
-        catch
-        {
-            SetStatus("Не удалось сохранить JSON-файл. Проверьте путь и права доступа.", true);
-        }
-    }
-
-    private async void ImportCsvAsync()
-    {
-        try
-        {
-            var files = await GetStorageProvider().OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = "Импортировать матрицу смежности CSV",
-                AllowMultiple = false,
-                FileTypeFilter = [CsvFileType]
-            });
-            if (files.Count == 0)
-            {
-                return;
-            }
-
-            var text = await File.ReadAllTextAsync(files[0].Path.LocalPath);
-            _graph = _files.ImportAdjacencyCsv(text);
-            if (_graph.Nodes.Count > 0)
-            {
-                _layout.Apply(_graph);
-            }
-
-            _nextNodeNumber = _graph.Nodes.Count + 1;
-            _surface.Graph = _graph;
-            _graphModeCombo.SelectedIndex = _graph.IsDirected ? 0 : 1;
-            _selectedNode = null;
-            _selectedEdge = null;
-            SetEditorMode(EditorMode.Select);
-            ModelChanged($"Импорт CSV завершён: вершин {_graph.Nodes.Count}, рёбер {_graph.Edges.Count}.");
         }
         catch
         {
             SetStatus("Не удалось импортировать CSV. Проверьте матрицу смежности и формат файла.", true);
         }
+    });
+
+    private Task<bool?> ChooseMatrixAsync()
+    {
+        var dialog = new Window
+        {
+            Title = "Сохранить матрицу",
+            SizeToContent = SizeToContent.WidthAndHeight,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false
+        };
+        dialog.Content = new StackPanel
+        {
+            Margin = new Thickness(16), Spacing = 8,
+            Children =
+            {
+                CreateButton("Матрица смежности", () => dialog.Close(false)),
+                CreateButton("Матрица инцидентности", () => dialog.Close(true)),
+                CreateButton("Отмена", () => dialog.Close())
+            }
+        };
+        return dialog.ShowDialog<bool?>(this);
     }
 
-    private async void ExportCsvAsync()
+    private async Task WithFileActionAsync(Func<Task> action)
+    {
+        if (_fileActionPending)
+        {
+            return;
+        }
+
+        _fileActionPending = true;
+        try
+        {
+            await action();
+        }
+        finally
+        {
+            _fileActionPending = false;
+        }
+    }
+
+    private async void OnWindowClosing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_closeConfirmed)
+        {
+            return;
+        }
+
+        e.Cancel = _fileActionPending || _graphRevision != _savedRevision;
+        if (!e.Cancel || _fileActionPending)
+        {
+            return;
+        }
+
+        await WithFileActionAsync(async () =>
+        {
+            if (await ConfirmGraphReplacementAsync())
+            {
+                _closeConfirmed = true;
+                Close();
+            }
+        });
+    }
+
+    private async Task<bool> ConfirmGraphReplacementAsync()
+    {
+        if (_graphRevision == _savedRevision)
+        {
+            return true;
+        }
+
+        var dialog = new Window
+        {
+            Title = "Несохранённые изменения",
+            SizeToContent = SizeToContent.WidthAndHeight,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
+        };
+        var buttons = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal,
+            Spacing = 8,
+            Children =
+            {
+                CreateButton("Сохранить", () => dialog.Close(true), primary: true),
+                CreateButton("Не сохранять", () => dialog.Close(false)),
+                CreateButton("Отмена", () => dialog.Close())
+            }
+        };
+        dialog.Content = new StackPanel
+        {
+            Margin = new Thickness(18),
+            Spacing = 16,
+            Children = { MakeText("Сохранить изменения текущего графа?"), buttons }
+        };
+        return await dialog.ShowDialog<bool?>(this) switch
+        {
+            true => await SaveGraphCsvAsync(),
+            false => true,
+            null => false
+        };
+    }
+
+    private async void ExportCsvAsync(GraphTablesWindow window)
     {
         try
         {
-            var file = await GetStorageProvider().SaveFilePickerAsync(new FilePickerSaveOptions
+            var incidence = window.IsIncidenceSelected;
+            var matrixName = incidence ? "инцидентности" : "смежности";
+            var graph = _graph;
+            var file = await window.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "Экспортировать матрицу смежности CSV",
-                SuggestedFileName = "graph.csv",
+                Title = $"Экспортировать матрицу {matrixName} CSV",
+                SuggestedFileName = incidence ? "incidence.csv" : "adjacency.csv",
                 DefaultExtension = "csv",
                 FileTypeChoices = [CsvFileType]
             });
@@ -661,69 +776,13 @@ public sealed class MainWindow : Window
                 return;
             }
 
-            await File.WriteAllTextAsync(file.Path.LocalPath, _files.ExportAdjacencyCsv(_graph));
-            SetStatus($"Матрица смежности экспортирована: {file.Name}");
+            var csv = _files.ExportMatrixCsv(graph, incidence);
+            await File.WriteAllTextAsync(GetCsvPath(file), csv, new System.Text.UTF8Encoding(true));
+            SetStatus($"Матрица {matrixName} экспортирована: {file.Name}");
         }
         catch
         {
             SetStatus("Не удалось экспортировать CSV. Проверьте путь и права доступа.", true);
-        }
-    }
-
-    private async void SaveMstAsync()
-    {
-        if (_result is null || !IsMstAlgorithm(_currentAlgorithm))
-        {
-            SetStatus("Сначала выполните алгоритм Краскала.", true);
-            return;
-        }
-
-        try
-        {
-            var selectedIds = _steps.Length > 0
-                ? _steps[^1].SelectedEdges
-                : new HashSet<Guid>();
-            var tree = new GraphModel
-            {
-                IsDirected = false,
-                Nodes = _graph.Nodes.Select(node => new GraphNode
-                {
-                    Id = node.Id,
-                    Label = node.Label,
-                    X = node.X,
-                    Y = node.Y
-                }).ToList(),
-                Edges = _graph.Edges
-                    .Where(edge => selectedIds.Contains(edge.Id))
-                    .Select(edge => new GraphEdge
-                    {
-                        Id = edge.Id,
-                        SourceId = edge.SourceId,
-                        TargetId = edge.TargetId,
-                        Weight = edge.Weight,
-                        Capacity = edge.Capacity
-                    })
-                    .ToList()
-            };
-
-            var file = await GetStorageProvider().SaveFilePickerAsync(new FilePickerSaveOptions
-            {
-                Title = "Сохранить минимальное остовное дерево",
-                SuggestedFileName = "minimum-spanning-tree.json",
-                DefaultExtension = "json",
-                FileTypeChoices = [JsonFileType]
-            });
-            if (file is null)
-            {
-                return;
-            }
-
-            await _files.SaveJsonAsync(file.Path.LocalPath, tree);
-            SetStatus($"Остовное дерево сохранено: {file.Name}");
-        }
-        catch
-        {
-            SetStatus("Не удалось сохранить остовное дерево. Проверьте путь и права доступа.", true);
         }
     }
 
@@ -741,21 +800,22 @@ public sealed class MainWindow : Window
 
         if (IsMstAlgorithm(kind) && _graph.IsDirected)
         {
-            SetStatus("Алгоритм Краскала доступен только для неориентированного графа.", true);
+            SetStatus("Остовное дерево строится для неориентированного графа.", true);
             return;
         }
 
+        var sameEndpoint = start is not null && start.Id == end?.Id;
         if (IsFlowAlgorithm(kind))
         {
-            if (!_graph.IsDirected)
+            if (!_graph.IsDirected && !sameEndpoint)
             {
                 SetStatus("Эдмондс — Карп работает только с ориентированным графом.", true);
                 return;
             }
 
-            if (end is null || start!.Id == end.Id)
+            if (end is null)
             {
-                SetStatus("Выберите разные начальную вершину и сток.", true);
+                SetStatus("Выберите конечную вершину.", true);
                 return;
             }
 
@@ -774,7 +834,8 @@ public sealed class MainWindow : Window
                 return;
             }
 
-            if (_graph.Edges.Any(edge => !double.IsFinite(edge.Weight) || edge.Weight < 0))
+            if (!sameEndpoint && !IsBellmanFord(kind)
+                && _graph.Edges.Any(edge => !double.IsFinite(edge.Weight) || edge.Weight < 0))
             {
                 SetStatus("Для Дейкстры веса должны быть конечными и неотрицательными.", true);
                 return;
@@ -790,8 +851,8 @@ public sealed class MainWindow : Window
             _stepIndex = 0;
             _logItems.Clear();
             _surface.Step = null;
+            ShowStepDetails(null);
             _stepText.Text = "";
-            _frontierText.Text = "";
             _pathEdgeIds = new HashSet<Guid>();
             _surface.HighlightedPathEdges = _pathEdgeIds;
             _surface.PathHighlightActive = false;
@@ -800,25 +861,28 @@ public sealed class MainWindow : Window
                 _steps = _algorithms.Traverse(_graph, start!.Id, IsBreadthFirst(kind)).ToArray();
                 _result = new AlgorithmResult(
                     _steps,
-                    $"Обход завершён. Посещено вершин: {_steps.Length}.",
+                    DescribeTraversalResult(_steps),
                     Array.Empty<Guid>(),
                     _steps.Length);
             }
             else if (IsShortestPathAlgorithm(kind))
             {
-                _result = _algorithms.ShortestPath(_graph, start!.Id, end!.Id);
+                _result = IsBellmanFord(kind)
+                    ? _algorithms.BellmanFord(_graph, start!.Id, end!.Id)
+                    : _algorithms.ShortestPath(_graph, start!.Id, end!.Id);
                 _steps = _result.Steps.ToArray();
                 _pathEdgeIds = GetPathEdges(_result.Path);
                 _surface.HighlightedPathEdges = _pathEdgeIds;
             }
             else if (IsFlowAlgorithm(kind))
             {
+                _graphRevision++;
                 _result = _algorithms.MaximumFlow(_graph, start!.Id, end!.Id);
                 _steps = _result.Steps.ToArray();
             }
             else
             {
-                _result = _algorithms.MinimumSpanningTree(_graph);
+                _result = IsPrim(kind) ? _algorithms.Prim(_graph) : _algorithms.MinimumSpanningTree(_graph);
                 _steps = _result.Steps.ToArray();
             }
 
@@ -828,7 +892,11 @@ public sealed class MainWindow : Window
             _markerStarted = false;
             _markerAnimating = false;
             _logItems.Clear();
-            _logItems.Add(_result.Summary);
+            for (var index = 0; index < _steps.Length; index++)
+            {
+                _logItems.Add($"{index + 1}. {_steps[index].Description}");
+            }
+
             if (_steps.Length > 0)
             {
                 ApplyStep();
@@ -836,15 +904,12 @@ public sealed class MainWindow : Window
             else
             {
                 _surface.Step = null;
-                _stepText.Text = _result.Summary;
-                _frontierText.Text = "";
+                _stepText.Text = "";
+                _logItems.Add(_result.Summary);
             }
 
             _surface.Refresh();
-            RefreshMatrices();
-            SetStatus(IsShortestPathAlgorithm(kind)
-                ? "Результат поиска добавлен в ход алгоритма."
-                : _result.Summary);
+            SetStatus("Шаги алгоритма подготовлены.");
         }
         catch (Exception exception)
         {
@@ -923,14 +988,15 @@ public sealed class MainWindow : Window
         _surface.HighlightedPathEdges = _pathEdgeIds;
         _surface.PathHighlightActive = false;
         _stepText.Text = "";
-        _frontierText.Text = "";
         _logItems.Clear();
+        ShowStepDetails(null);
         _surface.Refresh();
     }
 
     private void OnPlaybackShortcut(object? sender, KeyEventArgs e)
     {
-        if (e.Handled || e.Source is TextBox or ComboBox)
+        if (e.Handled || e.Source is TextBox or ComboBox
+            || (_speedSlider.IsKeyboardFocusWithin && e.Key is Key.Left or Key.Right))
         {
             return;
         }
@@ -1011,7 +1077,7 @@ public sealed class MainWindow : Window
     private void PlaybackTick()
     {
         const double tickMilliseconds = 16;
-        var speed = CurrentSpeed;
+        var speed = _speedSlider.Value;
         if (_playing)
         {
             _stepElapsed += tickMilliseconds * speed;
@@ -1059,15 +1125,20 @@ public sealed class MainWindow : Window
         _surface.PathHighlightActive = IsShortestPathAlgorithm(_currentAlgorithm)
             && _stepIndex == _steps.Length - 1;
         _stepText.Text = $"{_stepIndex + 1}/{_steps.Length}  ·  {step.Description}";
-        _frontierText.Text = string.IsNullOrWhiteSpace(step.Frontier)
-            ? ""
-            : $"Фронт: {step.Frontier}";
+        ShowStepDetails(step);
         _surface.Refresh();
-        _logItems.Add($"{_stepIndex + 1}. {step.Description}");
-        while (_logItems.Count > 200)
+        var isLastStep = _stepIndex == _steps.Length - 1;
+        if (isLastStep && _logItems.Count == _steps.Length && _result is not null)
         {
-            _logItems.RemoveAt(1);
+            _logItems.Add(_result.Summary);
         }
+        else if (!isLastStep && _logItems.Count > _steps.Length)
+        {
+            _logItems.RemoveAt(_steps.Length);
+        }
+
+        _logList.SelectedIndex = _stepIndex;
+        _logList.ScrollIntoView(isLastStep ? _logItems.Count - 1 : _stepIndex);
 
         if (_stepIndex == _steps.Length - 1 && _result is { Path.Count: > 1 } && !_markerStarted)
         {
@@ -1087,6 +1158,38 @@ public sealed class MainWindow : Window
         {
             RefreshProperties();
         }
+    }
+
+    private void OnLogStepSelected(object? sender, SelectionChangedEventArgs e)
+    {
+        var index = _logList.SelectedIndex;
+        if (index < 0 || index >= _steps.Length || index == _stepIndex)
+        {
+            return;
+        }
+
+        StopPlayback(clearMarker: true);
+        _stepIndex = index;
+        ApplyStep();
+    }
+
+    private void ShowStepDetails(AlgorithmStep? step)
+    {
+        var text = step is null ? "" : string.Join(Environment.NewLine,
+            new[] { step.Details, step.Frontier }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        _stepDetails.Text = text;
+        _stepDetailsView.IsVisible = text.Length > 0;
+        _stepDetailsRow.Height = text.Length > 0 ? new GridLength(3, GridUnitType.Star) : new GridLength(0);
+        _stepDetailsView.Offset = default;
+    }
+
+    private string DescribeTraversalResult(IReadOnlyList<AlgorithmStep> steps)
+    {
+        var order = steps.SelectMany(step => step.ActiveNodes).ToArray();
+        var summary = $"Посещено вершин: {order.Length}. Порядок: {string.Join(" → ", order.Select(GetNodeLabel))}.";
+        var unreachable = _graph.Nodes.Where(node => !steps[^1].VisitedNodes.Contains(node.Id))
+            .Select(node => node.Label).ToArray();
+        return unreachable.Length == 0 ? summary : $"{summary} Недостижимы из старта: {string.Join(", ", unreachable)}.";
     }
 
     private void UpdateMarkerPosition()
@@ -1189,7 +1292,7 @@ public sealed class MainWindow : Window
     {
         if (_tablesWindow is null)
         {
-            var window = new GraphTablesWindow(_graph);
+            var window = new GraphTablesWindow(_graph, ExportCsvAsync);
             window.Closed += (_, _) =>
             {
                 if (ReferenceEquals(_tablesWindow, window))
@@ -1208,6 +1311,7 @@ public sealed class MainWindow : Window
 
     private void ModelChanged(string message, bool clearFlows = true)
     {
+        _graphRevision++;
         StopPlayback(clearMarker: true);
         _result = null;
         _steps = [];
@@ -1226,8 +1330,8 @@ public sealed class MainWindow : Window
         }
 
         _stepText.Text = "";
-        _frontierText.Text = "";
         _logItems.Clear();
+        ShowStepDetails(null);
         _selectedNode = _graph.Nodes.FirstOrDefault(node => node.Id == _selectedNode?.Id);
         _selectedEdge = _graph.Edges.FirstOrDefault(edge => edge.Id == _selectedEdge?.Id);
         _surface.SelectedNodeId = _selectedNode?.Id;
@@ -1256,7 +1360,6 @@ public sealed class MainWindow : Window
     private void RefreshMatrices()
     {
         _tablesWindow?.UpdateGraph(_graph);
-        _logList.ItemsSource = _logItems;
     }
 
     private void RefreshProperties()
@@ -1318,8 +1421,10 @@ public sealed class MainWindow : Window
         _selectionText.Text = _selectedNode is not null
             ? $"Вершина: {_selectedNode.Label}"
             : _selectedEdge is not null
-                ? $"Ребро: {GetNodeLabel(_selectedEdge.SourceId)} → {GetNodeLabel(_selectedEdge.TargetId)}"
+                ? $"Ребро: {GetNodeLabel(_selectedEdge.SourceId)}{EdgeSeparator}{GetNodeLabel(_selectedEdge.TargetId)}"
                 : "Ничего не выбрано";
+
+    private string EdgeSeparator => _graph.IsDirected ? " → " : " — ";
 
     private void DeleteNode(GraphNode node)
     {
@@ -1343,6 +1448,7 @@ public sealed class MainWindow : Window
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
         _endPickerRow.IsVisible = IsShortestPathAlgorithm(kind) || IsFlowAlgorithm(kind);
         _surface.ShowCapacities = IsFlowAlgorithm(kind);
+        _surface.ShowEdgeLabels = !IsBreadthFirst(kind) && !IsDepthFirst(kind);
         _surface.Refresh();
     }
 
@@ -1351,9 +1457,10 @@ public sealed class MainWindow : Window
         var edges = new HashSet<Guid>();
         for (var index = 0; index + 1 < path.Count; index++)
         {
-            var edge = _graph.Edges.FirstOrDefault(item =>
+            var edge = _graph.Edges.Where(item =>
                 item.SourceId == path[index] && item.TargetId == path[index + 1]
-                || !_graph.IsDirected && item.SourceId == path[index + 1] && item.TargetId == path[index]);
+                || !_graph.IsDirected && item.SourceId == path[index + 1] && item.TargetId == path[index])
+                .MinBy(item => item.Weight);
             if (edge is not null)
             {
                 edges.Add(edge.Id);
@@ -1368,6 +1475,8 @@ public sealed class MainWindow : Window
     private static bool IsShortestPathAlgorithm(string kind) => kind.StartsWith("Кратчайший путь", StringComparison.Ordinal);
     private static bool IsFlowAlgorithm(string kind) => kind.StartsWith("Максимальный поток", StringComparison.Ordinal);
     private static bool IsMstAlgorithm(string kind) => kind.StartsWith("Минимальное остовное дерево", StringComparison.Ordinal);
+    private static bool IsBellmanFord(string kind) => kind.EndsWith("(Беллман — Форд)", StringComparison.Ordinal);
+    private static bool IsPrim(string kind) => kind.EndsWith("(Прим)", StringComparison.Ordinal);
 
     private static string TranslateAlgorithmError(Exception exception) =>
         exception switch
@@ -1400,17 +1509,29 @@ public sealed class MainWindow : Window
             ? (result.Path.Count - 1) * MarkerSegmentDurationMilliseconds()
             : 1;
 
-    private double CurrentSpeed => _speedCombo.SelectedIndex switch
-    {
-        0 => 0.5,
-        2 => 1.5,
-        3 => 2,
-        _ => 1
-    };
-
     private IStorageProvider GetStorageProvider() =>
         TopLevel.GetTopLevel(this)?.StorageProvider
         ?? throw new InvalidOperationException("Диалоги файлов недоступны в текущем приложении.");
+
+    private Task<IStorageFile?> PickCsvSaveFileAsync(string title, string name) =>
+        GetStorageProvider().SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = title,
+            SuggestedFileName = name,
+            DefaultExtension = "csv",
+            FileTypeChoices = [CsvFileType]
+        });
+
+    private static string GetCsvPath(IStorageFile file)
+    {
+        var path = file.Path.LocalPath;
+        if (!string.Equals(Path.GetExtension(path), ".csv", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException("A .csv file is required.");
+        }
+
+        return path;
+    }
 
     private void SetStatus(string text, bool error = false)
     {
