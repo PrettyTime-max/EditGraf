@@ -58,7 +58,16 @@ public sealed class MainWindow : Window
     };
     private readonly TextBlock _selectionText = new();
     private readonly Button _playButton = new() { Content = "▶  Запустить" };
+    private readonly StackPanel _startPickerRow = new() { Spacing = 9 };
     private readonly StackPanel _endPickerRow = new() { Spacing = 7 };
+    private readonly TextBlock _spanningTreeError = new()
+    {
+        Text = "Невозможно построить остовное дерево для ориентированного графа. Выберите неориентированный граф.",
+        FontSize = 13,
+        Foreground = Brush.Parse("#B91C1C"),
+        TextWrapping = TextWrapping.Wrap,
+        IsVisible = false
+    };
 
     private GraphModel _graph = new();
     private GraphTablesWindow? _tablesWindow;
@@ -381,8 +390,9 @@ public sealed class MainWindow : Window
         var algorithmContent = new StackPanel { Spacing = 9 };
         algorithmContent.Children.Add(MakeText("АЛГОРИТМ", true));
         algorithmContent.Children.Add(_algorithmCombo);
-        algorithmContent.Children.Add(MakeText("Начальная вершина"));
-        algorithmContent.Children.Add(_startCombo);
+        _startPickerRow.Children.Add(MakeText("Начальная вершина"));
+        _startPickerRow.Children.Add(_startCombo);
+        algorithmContent.Children.Add(_startPickerRow);
         _endPickerRow.Children.Add(MakeText("Конечная вершина"));
         _endPickerRow.Children.Add(_endCombo);
         algorithmContent.Children.Add(_endPickerRow);
@@ -397,6 +407,7 @@ public sealed class MainWindow : Window
         playback.Children.Add(CreateButton("▶|", NextStep));
         playback.Children.Add(CreateButton("↺", ResetPlayback));
         algorithmContent.Children.Add(playback);
+        algorithmContent.Children.Add(_spanningTreeError);
         algorithmContent.Children.Add(MakeText("Пробел — запуск/пауза · ← / → — шаги"));
         var speedLabel = MakeText("");
         void UpdateSpeedLabel() => speedLabel.Text = $"Скорость: {_speedSlider.Value:0.##}×";
@@ -789,18 +800,19 @@ public sealed class MainWindow : Window
     private void RunAlgorithm()
     {
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
-        var start = _startCombo.SelectedItem as GraphNode;
-        var end = _endCombo.SelectedItem as GraphNode;
-
-        if (!IsMstAlgorithm(kind) && start is null)
+        var isSpanningTree = IsMstAlgorithm(kind);
+        if (isSpanningTree && _graph.IsDirected)
         {
-            SetStatus("Добавьте вершину и выберите начальную вершину.", true);
+            _spanningTreeError.IsVisible = true;
             return;
         }
 
-        if (IsMstAlgorithm(kind) && _graph.IsDirected)
+        var start = _startCombo.SelectedItem as GraphNode;
+        var end = _endCombo.SelectedItem as GraphNode;
+
+        if (!isSpanningTree && start is null)
         {
-            SetStatus("Остовное дерево строится для неориентированного графа.", true);
+            SetStatus("Добавьте вершину и выберите начальную вершину.", true);
             return;
         }
 
@@ -1312,6 +1324,11 @@ public sealed class MainWindow : Window
     private void ModelChanged(string message, bool clearFlows = true)
     {
         _graphRevision++;
+        if (!_graph.IsDirected)
+        {
+            _spanningTreeError.IsVisible = false;
+        }
+
         StopPlayback(clearMarker: true);
         _result = null;
         _steps = [];
@@ -1446,6 +1463,8 @@ public sealed class MainWindow : Window
     private void UpdateAlgorithmFields()
     {
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
+        _spanningTreeError.IsVisible = false;
+        _startPickerRow.IsVisible = !IsMstAlgorithm(kind);
         _endPickerRow.IsVisible = IsShortestPathAlgorithm(kind) || IsFlowAlgorithm(kind);
         _surface.ShowCapacities = IsFlowAlgorithm(kind);
         _surface.ShowEdgeLabels = !IsBreadthFirst(kind) && !IsDepthFirst(kind);
