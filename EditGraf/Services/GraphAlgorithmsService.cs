@@ -440,6 +440,14 @@ public sealed class GraphAlgorithmsService
             }
         }
 
+        if (graph.Nodes.Count == 1)
+        {
+            var node = graph.Nodes[0];
+            var step = CreateStep("Все вершины уже в одной группе.", [node.Id], [node.Id], [], [],
+                details: [$"В графе только {node.Label}. Остов построен без рёбер, его вес равен 0."]);
+            return new AlgorithmResult([step], "Минимальное остовное дерево: 0 рёбер; вес: 0.", [], 0);
+        }
+
         var disjointSet = new DisjointSet(graph.Nodes.Select(node => node.Id));
         var selectedEdges = new HashSet<Guid>();
         var visitedNodes = new HashSet<Guid>();
@@ -456,8 +464,8 @@ public sealed class GraphAlgorithmsService
         {
             var source = adapter.GetNode(edge.SourceId).Label;
             var target = adapter.GetNode(edge.TargetId).Label;
-            var sourceComponent = adapter.GetNode(disjointSet.Find(edge.SourceId)).Label;
-            var targetComponent = adapter.GetNode(disjointSet.Find(edge.TargetId)).Label;
+            var groupsBefore = disjointSet.ComponentCount;
+            var weightBefore = totalWeight;
             var included = disjointSet.Union(edge.SourceId, edge.TargetId);
             if (included)
             {
@@ -471,6 +479,7 @@ public sealed class GraphAlgorithmsService
                 }
             }
 
+            var treeComplete = disjointSet.ComponentCount == 1;
             steps.Add(CreateStep(
                 included
                     ? $"Добавлено ребро {source} — {target}."
@@ -481,11 +490,21 @@ public sealed class GraphAlgorithmsService
                 selectedEdges,
                 details:
                 [
-                    $"Рассматривается следующее ребро по возрастанию веса: {source} — {target}, вес {Number(edge.Weight)}.",
-                    $"До проверки {source} входит в компоненту с представителем {sourceComponent}, {target} — с представителем {targetComponent}.",
-                    included ? "Компоненты различаются, ребро объединяет их." : "Концы уже в одной компоненте, ребро замкнуло бы цикл.",
-                    $"Компонент осталось: {disjointSet.ComponentCount}. Суммарный вес: {Number(totalWeight)}."
+                    $"Среди оставшихся рёбер выбираем ребро с минимальным весом. Проверяем {source} — {target}, вес {Number(edge.Weight)}.",
+                    included
+                        ? $"Между {source} и {target} пока нет пути по выбранным рёбрам. Добавляем ребро и соединяем две группы вершин."
+                        : edge.SourceId == edge.TargetId
+                            ? $"Ребро ведёт из {source} в ту же вершину. Пропускаем петлю, так как она образует цикл."
+                            : $"Между {source} и {target} уже есть путь по выбранным рёбрам. Пропускаем ребро, чтобы не замкнуть цикл.",
+                    included
+                        ? $"Число групп вершин уменьшилось с {groupsBefore} до {disjointSet.ComponentCount}. Общий вес до шага — {Number(weightBefore)}, после — {Number(totalWeight)}."
+                            + (treeComplete ? " Все вершины в одной группе. Минимальное остовное дерево построено." : "")
+                        : $"Число групп вершин по-прежнему равно {groupsBefore}. Общий вес выбранных рёбер — {Number(totalWeight)}."
                 ]));
+            if (treeComplete)
+            {
+                break;
+            }
         }
 
         var isolated = OrderByLabel(graph.Nodes.Select(node => node.Id).Where(id => !visitedNodes.Contains(id)), adapter)
@@ -493,12 +512,12 @@ public sealed class GraphAlgorithmsService
         if (isolated.Length > 0)
         {
             steps.Add(CreateStep("Вершины без рёбер остова.", isolated, visitedNodes, [], selectedEdges,
-                details: [$"Каждая из этих вершин образует отдельную компоненту: {NodeLabels(isolated, adapter)}."]));
+                details: [$"Каждая из перечисленных вершин образует отдельную группу: {NodeLabels(isolated, adapter)}."]));
         }
 
         var isForest = graph.Nodes.Count > 0 && disjointSet.ComponentCount > 1;
         var summary = isForest
-            ? $"Минимальный остовный лес: {selectedEdges.Count} рёбер, компонент: {disjointSet.ComponentCount}; вес: {totalWeight.ToString("R", CultureInfo.InvariantCulture)}."
+            ? $"Минимальный остовный лес: {selectedEdges.Count} рёбер, групп вершин: {disjointSet.ComponentCount}; вес: {totalWeight.ToString("R", CultureInfo.InvariantCulture)}."
             : $"Минимальное остовное дерево: {selectedEdges.Count} рёбер; вес: {totalWeight.ToString("R", CultureInfo.InvariantCulture)}.";
 
         return new AlgorithmResult(steps.AsReadOnly(), summary, Array.Empty<Guid>(), totalWeight);
@@ -550,9 +569,9 @@ public sealed class GraphAlgorithmsService
 
             components++;
             var rootName = adapter.GetNode(root).Label;
-            var initialDetails = new List<string> { $"{rootName} ещё не входит в остов и выбрана началом новой компоненты." };
+            var initialDetails = new List<string> { $"{rootName} ещё не входит в остов и становится первой вершиной нового множества." };
             EnqueueNeighbors(root, initialDetails);
-            steps.Add(CreateStep($"Начало компоненты: {rootName}.", [root], visited, [], selected,
+            steps.Add(CreateStep($"Новое множество вершин начинается с {rootName}.", [root], visited, [], selected,
                 details: initialDetails));
             while (frontier.TryDequeue(out var candidate, out _))
             {
@@ -583,7 +602,7 @@ public sealed class GraphAlgorithmsService
             }
         }
 
-        var kind = components > 1 ? $"Минимальный остовный лес (компонент: {components})" : "Минимальное остовное дерево";
+        var kind = components > 1 ? $"Минимальный остовный лес (множеств вершин: {components})" : "Минимальное остовное дерево";
         var summary = $"{kind}: {selected.Count} рёбер; вес: {total.ToString("R", CultureInfo.InvariantCulture)}.";
         return new AlgorithmResult(steps.AsReadOnly(), summary, Array.Empty<Guid>(), total);
     }

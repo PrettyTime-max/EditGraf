@@ -122,6 +122,29 @@ public sealed class GraphAlgorithmsServiceTests
     }
 
     [Fact]
+    public void MinimumSpanningTree_StopsOnLastConnectingEdge()
+    {
+        var graph = CreateGraph(false, ("A", "B", 3d), ("B", "C", 1d), ("A", "C", 4d));
+
+        var result = _algorithms.MinimumSpanningTree(graph);
+
+        Assert.Equal(new[] { Edge(graph, "B", "C").Id, Edge(graph, "A", "B").Id },
+            result.Steps.Select(step => Assert.Single(step.ActiveEdges)));
+        Assert.Equal(4d, result.Value);
+    }
+
+    [Fact]
+    public void MinimumSpanningTree_SingleVertexSkipsItsLoop()
+    {
+        var graph = CreateGraph(false, ("A", "A", 2d));
+
+        var result = _algorithms.MinimumSpanningTree(graph);
+
+        Assert.Empty(Assert.Single(result.Steps).ActiveEdges);
+        Assert.Equal(0d, result.Value);
+    }
+
+    [Fact]
     public void MinimumSpanningTree_ReturnsForestForDisconnectedUndirectedGraph()
     {
         var graph = CreateGraph(
