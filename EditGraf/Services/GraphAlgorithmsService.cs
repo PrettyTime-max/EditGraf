@@ -523,12 +523,19 @@ public sealed class GraphAlgorithmsService
         return new AlgorithmResult(steps.AsReadOnly(), summary, Array.Empty<Guid>(), totalWeight);
     }
 
-    public AlgorithmResult Prim(GraphModel graph)
+    public AlgorithmResult Prim(GraphModel graph, Guid? startId = null)
     {
         var adapter = GraphAdapter.Create(graph);
         if (graph.IsDirected || graph.Edges.Any(edge => !double.IsFinite(edge.Weight)))
         {
             throw new ArgumentException("Prim requires an undirected graph with finite weights.", nameof(graph));
+        }
+
+        var roots = OrderByLabel(graph.Nodes.Select(node => node.Id), adapter);
+        if (startId is { } start)
+        {
+            EnsureNodeExists(adapter, start, nameof(startId));
+            roots = roots.Where(id => id != start).Prepend(start);
         }
 
         var visited = new HashSet<Guid>();
@@ -538,6 +545,17 @@ public sealed class GraphAlgorithmsService
         var components = 0;
         var total = 0d;
 
+        string DescribeEdge(Guid source, Guid target, double weight) =>
+            $"{adapter.GetNode(source).Label} — {adapter.GetNode(target).Label} (вес {Number(weight)})";
+
+        string QueueState()
+        {
+            var pending = frontier.UnorderedItems
+                .OrderBy(item => item.Priority)
+                .Select(item => DescribeEdge(item.Element.Source, item.Element.Target, item.Priority.Weight));
+            return $"Очередь рёбер после шага (первое — следующее): {OrEmpty(string.Join(", ", pending))}.";
+        }
+
         void EnqueueNeighbors(Guid source, List<string> details)
         {
             var name = adapter.GetNode(source).Label;
@@ -545,7 +563,7 @@ public sealed class GraphAlgorithmsService
             foreach (var (target, edge) in adapter.GetNeighbors(source))
             {
                 hasNeighbors = true;
-                var connection = $"{name} — {adapter.GetNode(target).Label} (вес {Number(edge.Weight)})";
+                var connection = DescribeEdge(source, target, edge.Weight);
                 if (visited.Contains(target))
                 {
                     details.Add($"{connection}: сосед уже включён в остов.");
@@ -560,7 +578,7 @@ public sealed class GraphAlgorithmsService
                 details.Add($"У {name} нет соседей.");
         }
 
-        foreach (var root in OrderByLabel(graph.Nodes.Select(node => node.Id), adapter))
+        foreach (var root in roots)
         {
             if (!visited.Add(root))
             {
@@ -569,21 +587,29 @@ public sealed class GraphAlgorithmsService
 
             components++;
             var rootName = adapter.GetNode(root).Label;
-            var initialDetails = new List<string> { $"{rootName} ещё не входит в остов и становится первой вершиной нового множества." };
+            var initialDetails = new List<string>
+            {
+                components == 1
+                    ? $"Начинаем с вершины {rootName}. Ставим в очередь рёбра к соседям вне остова."
+                    : $"Очередь опустела. Начинаем построение остова для следующей группы вершин с {rootName}."
+            };
             EnqueueNeighbors(root, initialDetails);
             steps.Add(CreateStep($"Новое множество вершин начинается с {rootName}.", [root], visited, [], selected,
-                details: initialDetails));
+                QueueState(), details: initialDetails));
             while (frontier.TryDequeue(out var candidate, out _))
             {
                 var (source, target, edge) = candidate;
                 var from = adapter.GetNode(source).Label;
                 var to = adapter.GetNode(target).Label;
-                var details = new List<string> { $"Из очереди взято ребро {from} — {to} с наименьшим весом {Number(edge.Weight)}." };
+                var details = new List<string>
+                {
+                    $"Берём {DescribeEdge(source, target, edge.Weight)}. У этого ребра минимальный вес среди рёбер в очереди."
+                };
                 if (!visited.Add(target))
                 {
                     details.Add($"{to} уже в остове. Добавление ребра замкнуло бы цикл.");
                     steps.Add(CreateStep($"Ребро {from} — {to} пропущено.",
-                        [source, target], visited, [edge.Id], selected, details: details));
+                        [source, target], visited, [edge.Id], selected, QueueState(), details: details));
                     continue;
                 }
 
@@ -594,11 +620,11 @@ public sealed class GraphAlgorithmsService
                     throw new InvalidOperationException("The spanning tree exceeds the supported numeric range.");
                 }
 
-                details.Add($"{to} добавлена в остов через {from}. Суммарный вес: {Number(total)}.");
+                details.Add($"{from} уже в остове, а {to} ещё нет. Добавляем ребро и присоединяем {to} без образования цикла. Общий вес — {Number(total)}.");
                 EnqueueNeighbors(target, details);
                 steps.Add(CreateStep(
                     $"Добавлено ребро {from} — {to}.",
-                    [source, target], visited, [edge.Id], selected, details: details));
+                    [source, target], visited, [edge.Id], selected, QueueState(), details: details));
             }
         }
 

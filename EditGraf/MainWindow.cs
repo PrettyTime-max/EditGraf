@@ -801,6 +801,7 @@ public sealed class MainWindow : Window
     {
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
         var isSpanningTree = IsMstAlgorithm(kind);
+        var isPrim = IsPrim(kind);
         if (isSpanningTree && _graph.IsDirected)
         {
             _spanningTreeError.IsVisible = true;
@@ -810,7 +811,7 @@ public sealed class MainWindow : Window
         var start = _startCombo.SelectedItem as GraphNode;
         var end = _endCombo.SelectedItem as GraphNode;
 
-        if (!isSpanningTree && start is null)
+        if ((!isSpanningTree || isPrim) && start is null)
         {
             SetStatus("Добавьте вершину и выберите начальную вершину.", true);
             return;
@@ -894,7 +895,7 @@ public sealed class MainWindow : Window
             }
             else
             {
-                _result = IsPrim(kind) ? _algorithms.Prim(_graph) : _algorithms.MinimumSpanningTree(_graph);
+                _result = isPrim ? _algorithms.Prim(_graph, start!.Id) : _algorithms.MinimumSpanningTree(_graph);
                 _steps = _result.Steps.ToArray();
             }
 
@@ -1464,7 +1465,7 @@ public sealed class MainWindow : Window
     {
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
         _spanningTreeError.IsVisible = false;
-        _startPickerRow.IsVisible = !IsMstAlgorithm(kind);
+        _startPickerRow.IsVisible = !IsMstAlgorithm(kind) || IsPrim(kind);
         _endPickerRow.IsVisible = IsShortestPathAlgorithm(kind) || IsFlowAlgorithm(kind);
         _surface.ShowCapacities = IsFlowAlgorithm(kind);
         _surface.ShowEdgeLabels = !IsBreadthFirst(kind) && !IsDepthFirst(kind);

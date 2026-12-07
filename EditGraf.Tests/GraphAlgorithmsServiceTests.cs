@@ -161,6 +161,24 @@ public sealed class GraphAlgorithmsServiceTests
         Assert.Contains("остовный лес", result.Summary, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void Prim_StartsAtChosenVertexAndShowsThePriorityQueue()
+    {
+        var graph = CreateGraph(false, ("A", "B", 3d), ("A", "C", 2d), ("B", "C", 1d));
+        var startId = Id(graph, "C");
+
+        var result = _algorithms.Prim(graph, startId);
+
+        Assert.Equal(startId, Assert.Single(result.Steps[0].ActiveNodes));
+        Assert.EndsWith("C — B (вес 1), C — A (вес 2).", result.Steps[0].Frontier);
+        Assert.Equal(Edge(graph, "B", "C").Id, Assert.Single(result.Steps[1].ActiveEdges));
+        Assert.EndsWith("C — A (вес 2), B — A (вес 3).", result.Steps[1].Frontier);
+        Assert.Contains("минимальный вес", result.Steps[1].Details);
+        Assert.Contains("замкнуло бы цикл", result.Steps[^1].Details);
+        Assert.EndsWith("пусто.", result.Steps[^1].Frontier);
+        Assert.Equal(3d, result.Value);
+    }
+
     private static GraphModel CreateGraph(params (string Source, string Target)[] edges) =>
         CreateGraph(isDirected: true, edges.Select(edge => (edge.Source, edge.Target, 1d)).ToArray());
 
