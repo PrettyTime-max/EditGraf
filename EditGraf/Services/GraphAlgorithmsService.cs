@@ -314,42 +314,57 @@ public sealed class GraphAlgorithmsService
         {
             var label = adapter.GetNode(sourceId).Label;
             var step = CreateStep($"Источник и сток совпадают: {label}.",
-                [sourceId], [sourceId], [], [], edgeFlows: SnapshotFlows(graph));
+                [sourceId], [sourceId], [], [], edgeFlows: SnapshotFlows(graph),
+                details: ["Источник и сток совпадают, поэтому максимальный поток равен 0."]);
             return new AlgorithmResult([step], "Максимальный поток: 0.", [], 0);
         }
 
         var steps = new List<AlgorithmStep>();
+        var flows = SnapshotFlows(graph);
+        var selectedEdges = FrozenSet<Guid>.Empty;
         steps.Add(CreateStep(
             "Начальный поток равен 0.",
             [sourceId, sinkId],
             [sourceId],
             [],
             [],
-            edgeFlows: SnapshotFlows(graph),
+            edgeFlows: flows,
             details: [$"Источник — {adapter.GetNode(sourceId).Label}, сток — {adapter.GetNode(sinkId).Label}.",
-                "Поиск в ширину проверяет переходы с положительной остаточной пропускной способностью."]));
+                "Форд — Фалкерсон ищет увеличивающий путь обходом в глубину по переходам с положительной остаточной пропускной способностью."]));
         var totalFlow = 0d;
 
         while (true)
         {
-            var searchDetails = new List<string>();
             var foundPath = TryFindAugmentingPath(
                 graph,
                 adapter,
                 sourceId,
                 sinkId,
-                searchDetails,
+                steps,
+                flows,
+                selectedEdges,
                 out var parents,
                 out var reachable);
             if (!foundPath)
             {
-                searchDetails.Add("Очередь пуста. Сток в остаточной сети недостижим.");
+                var details = new List<string>
+                {
+                    "Все доступные ветви проверены. Сток в остаточной сети недостижим.",
+                    $"Максимальный поток из {adapter.GetNode(sourceId).Label} в {adapter.GetNode(sinkId).Label} равен {Number(totalFlow)}."
+                };
+                if (totalFlow > 0)
+                {
+                    details.Add("Распределение итогового потока по путям");
+                    details.AddRange(DescribeFlowPaths(adapter, sourceId, sinkId, flows));
+                }
+
                 steps.Add(CreateStep(
                     totalFlow == 0 ? "Сток недостижим по дугам с положительной пропускной способностью."
                         : "Увеличивающих путей больше нет.",
-                    [], reachable, [], graph.Edges.Where(edge => edge.Flow > 0).Select(edge => edge.Id),
+                    [], reachable, [], selectedEdges,
                     $"Достижимы из источника: {NodeLabels(OrderByLabel(reachable, adapter), adapter)}",
-                    SnapshotFlows(graph), searchDetails));
+                    edgeFlows: flows,
+                    details: details));
                 break;
             }
 
@@ -366,39 +381,14 @@ public sealed class GraphAlgorithmsService
             }
 
             path.Reverse();
-            searchDetails.Add($"Минимальный остаток на пути: min({string.Join(", ", path.Select(arc => Number(arc.ResidualCapacity)))}) = {Number(bottleneck)}.");
-            foreach (var arc in path)
-            {
-                var previous = arc.Edge.Flow;
-                if (arc.IsForward)
-                {
-                    arc.Edge.Flow += bottleneck;
-                }
-                else
-                {
-                    arc.Edge.Flow -= bottleneck;
-                }
-                var from = adapter.GetNode(arc.Edge.SourceId).Label;
-                var to = adapter.GetNode(arc.Edge.TargetId).Label;
-                var operation = arc.IsForward ? "+" : "−";
-                searchDetails.Add($"Поток на {from} → {to}: {Number(previous)} {operation} {Number(bottleneck)} = {Number(arc.Edge.Flow)}.");
-            }
-
-            totalFlow += bottleneck;
-            if (!double.IsFinite(totalFlow))
+            var nextTotal = totalFlow + bottleneck;
+            if (!double.IsFinite(nextTotal))
             {
                 throw new InvalidOperationException("The maximum flow exceeds the supported numeric range.");
             }
-            searchDetails.Add($"Суммарный поток после увеличения: {Number(totalFlow)}.");
 
-            var activeNodes = new HashSet<Guid> { sourceId };
-            foreach (var arc in path)
-            {
-                activeNodes.Add(arc.ToId);
-            }
-
+            var activeNodes = path.Select(arc => arc.ToId).Prepend(sourceId).ToHashSet();
             var activeEdges = path.Select(arc => arc.Edge.Id).ToHashSet();
-            var selectedEdges = graph.Edges.Where(edge => edge.Flow > 0).Select(edge => edge.Id);
             var pathDescription = string.Join(
                 " · ",
                 path.Select(arc =>
@@ -408,13 +398,50 @@ public sealed class GraphAlgorithmsService
                     return $"{adapter.GetNode(arc.FromId).Label} {arrow} {adapter.GetNode(arc.ToId).Label}{reverseLabel}";
                 }));
             steps.Add(CreateStep(
-                $"Путь: {pathDescription}. Увеличение потока Δ={bottleneck.ToString("R", CultureInfo.InvariantCulture)}.",
-                activeNodes,
-                reachable,
-                activeEdges,
-                selectedEdges,
-                edgeFlows: SnapshotFlows(graph),
-                details: searchDetails));
+                $"Увеличивающий путь: {pathDescription}.",
+                activeNodes, reachable, activeEdges, selectedEdges, edgeFlows: flows,
+                details: ["От стока до истока прошли по сохранённым предшественникам и восстановили путь."]));
+            steps.Add(CreateStep(
+                $"Наибольшее увеличение потока по этому пути — {Number(bottleneck)}.",
+                activeNodes, reachable, activeEdges, selectedEdges, edgeFlows: flows,
+                details: [$"Берём наименьший остаток среди переходов пути. " +
+                    $"min({string.Join(", ", path.Select(arc => Number(arc.ResidualCapacity)))}) = {Number(bottleneck)}."]));
+
+            var updates = new List<(GraphEdge Edge, double Flow)>();
+            foreach (var arc in path)
+            {
+                var previous = arc.Edge.Flow;
+                var next = arc.IsForward ? previous + bottleneck : previous - bottleneck;
+                if (arc.IsForward && bottleneck == arc.ResidualCapacity)
+                {
+                    next = arc.Edge.Capacity;
+                }
+
+                var from = adapter.GetNode(arc.Edge.SourceId).Label;
+                var to = adapter.GetNode(arc.Edge.TargetId).Label;
+                var operation = arc.IsForward ? "+" : "−";
+                var reason = arc.IsForward
+                    ? "Переход прямой. Прибавляем величину увеличения к потоку на дуге."
+                    : "Переход обратный. Вычитаем величину увеличения из потока на исходной дуге.";
+                steps.Add(CreateStep(
+                    $"Рассчитываем новый поток на дуге {from} → {to}.",
+                    [arc.FromId, arc.ToId], reachable, [arc.Edge.Id], selectedEdges, edgeFlows: flows,
+                    details: [reason, $"{Number(previous)} {operation} {Number(bottleneck)} = {Number(next)}."]));
+                updates.Add((arc.Edge, next));
+            }
+
+            foreach (var (edge, flow) in updates)
+            {
+                edge.Flow = flow;
+            }
+            flows = SnapshotFlows(graph);
+            selectedEdges = flows.Where(entry => entry.Value > 0).Select(entry => entry.Key).ToFrozenSet();
+            steps.Add(CreateStep(
+                $"Поток увеличен на {Number(bottleneck)}.",
+                activeNodes, reachable, activeEdges, selectedEdges, edgeFlows: flows,
+                details: ["Применяем рассчитанные изменения ко всем дугам пути.",
+                    $"Суммарный поток равен {Number(totalFlow)} + {Number(bottleneck)} = {Number(nextTotal)}."]));
+            totalFlow = nextTotal;
         }
 
         return new AlgorithmResult(
@@ -736,60 +763,95 @@ public sealed class GraphAlgorithmsService
         GraphAdapter adapter,
         Guid sourceId,
         Guid sinkId,
-        List<string> details,
+        List<AlgorithmStep> steps,
+        IReadOnlyDictionary<Guid, double> flows,
+        IReadOnlySet<Guid> selectedEdges,
         out Dictionary<Guid, ResidualArc> parents,
         out HashSet<Guid> reachable)
     {
         parents = [];
         reachable = [sourceId];
-        var frontier = new Queue<Guid>();
-        frontier.Enqueue(sourceId);
+        var marked = reachable;
+        var frontier = new Stack<(Guid VertexId, ResidualArc[] Arcs, int NextArc)>();
 
-        while (frontier.TryDequeue(out var currentId))
+        void AddSearchStep(string description, Guid[] nodes, Guid[] edges, params string[] details)
         {
-            var current = adapter.GetNode(currentId).Label;
-            details.Add($"Из очереди взята вершина {current}.");
+            steps.Add(CreateStep(description, nodes, marked, edges, selectedEdges,
+                $"Стек обхода (с вершины): {OrEmpty(NodeLabels(frontier.Select(item => item.VertexId), adapter))}.",
+                edgeFlows: flows, details: details));
+        }
+
+        void EnterVertex(Guid vertexId)
+        {
             var arcs = graph.Edges
-                .SelectMany(edge => ResidualArcsFrom(edge, currentId))
+                .SelectMany(edge => ResidualArcsFrom(edge, vertexId))
                 .OrderBy(arc => adapter.GetNode(arc.ToId).Label, StringComparer.Ordinal)
                 .ThenBy(arc => arc.ToId)
                 .ThenBy(arc => arc.Edge.Id)
                 .ToArray();
 
-            if (arcs.Length == 0)
-                details.Add($"У {current} нет остаточных переходов.");
+            frontier.Push((vertexId, arcs, 0));
+        }
 
-            foreach (var arc in arcs)
+        EnterVertex(sourceId);
+        AddSearchStep("Начинаем поиск увеличивающего пути.", [sourceId], [],
+            "Начинаем новый обход в глубину. Отмечаем исток и помещаем его в стек.");
+        while (frontier.TryPop(out var frame))
+        {
+            var current = adapter.GetNode(frame.VertexId).Label;
+            if (frame.NextArc < frame.Arcs.Length)
             {
+                var arc = frame.Arcs[frame.NextArc];
+                frontier.Push((frame.VertexId, frame.Arcs, frame.NextArc + 1));
                 var target = adapter.GetNode(arc.ToId).Label;
-                var calculation = arc.IsForward
-                    ? $"прямая, остаток {Number(arc.Edge.Capacity)} − {Number(arc.Edge.Flow)} = {Number(arc.ResidualCapacity)}"
-                    : $"обратная, остаток равен текущему потоку {Number(arc.ResidualCapacity)}";
-                var transition = $"{current} → {target} ({calculation})";
+                var connection = arc.IsForward
+                    ? $"Проверяем прямую дугу {current} → {target}."
+                    : $"Проверяем обратный переход из {current} в {target} по дуге {target} → {current}.";
+                Guid[] nodes = [arc.FromId, arc.ToId];
+                Guid[] edges = [arc.Edge.Id];
+                if (marked.Contains(arc.ToId))
+                {
+                    AddSearchStep($"Пропускаем переход {current} → {target}.", nodes, edges,
+                        connection, $"Вершина {target} уже посещена в этом поиске.");
+                    continue;
+                }
+
+                var flow = Number(arc.Edge.Flow);
+                var capacity = Number(arc.Edge.Capacity);
                 if (arc.ResidualCapacity <= 0)
                 {
-                    details.Add($"{transition}: остаток равен нулю, переход пропущен.");
+                    var reason = arc.IsForward
+                        ? $"Пропускная способность исчерпана ({capacity} = {flow})."
+                        : $"Поток по исходной дуге равен {flow}, уменьшать его нельзя.";
+                    AddSearchStep($"Пропускаем переход {current} → {target}.", nodes, edges,
+                        connection, $"Вершина {target} ещё не посещена. {reason}");
                     continue;
                 }
 
-                if (!reachable.Add(arc.ToId))
-                {
-                    details.Add($"{transition}: вершина уже обнаружена.");
-                    continue;
-                }
-
+                var reasonToProceed = arc.IsForward
+                    ? $"Пропускная способность больше потока ({capacity} > {flow}). Свободная пропускная способность равна {Number(arc.ResidualCapacity)}."
+                    : $"По исходной дуге идёт положительный поток ({flow} > 0). Его можно уменьшить на {Number(arc.ResidualCapacity)}.";
+                var explanation = $"Вершина {target} ещё не посещена. {reasonToProceed} Можно перейти из {current} в {target}.";
+                marked.Add(arc.ToId);
                 parents.Add(arc.ToId, arc);
                 if (arc.ToId == sinkId)
                 {
-                    details.Add($"{transition}: сток найден.");
+                    AddSearchStep($"Достигли стока {target}.", nodes, edges,
+                        connection, explanation, "Запоминаем предшественника стока и завершаем поиск пути.");
                     return true;
                 }
 
-                frontier.Enqueue(arc.ToId);
-                details.Add($"{transition}: вершина добавлена в очередь.");
+                EnterVertex(arc.ToId);
+                AddSearchStep($"Переходим из {current} в {target}.", nodes, edges,
+                    connection, explanation, $"Добавляем вершину {target} в стек обхода в глубину.");
             }
-
-            details.Add($"Очередь: {OrEmpty(NodeLabels(frontier, adapter))}.");
+            else if (frontier.TryPeek(out var previous))
+            {
+                var previousLabel = adapter.GetNode(previous.VertexId).Label;
+                AddSearchStep($"Возвращаемся к {previousLabel}.", [frame.VertexId, previous.VertexId],
+                    [parents[frame.VertexId].Edge.Id],
+                    $"Все переходы из {current} проверены. Убираем {current} из стека и продолжаем поиск из {previousLabel}.");
+            }
         }
 
         return false;
@@ -805,6 +867,45 @@ public sealed class GraphAlgorithmsService
         if (edge.TargetId == nodeId)
         {
             yield return new ResidualArc(edge.TargetId, edge.SourceId, edge, false, edge.Flow);
+        }
+    }
+
+    private static IEnumerable<string> DescribeFlowPaths(
+        GraphAdapter adapter, Guid sourceId, Guid sinkId, IReadOnlyDictionary<Guid, double> flows)
+    {
+        // Decompose a copy of the final flow so playback and the graph keep their values.
+        var remaining = flows.ToDictionary();
+        while (true)
+        {
+            var parents = new Dictionary<Guid, (Guid NodeId, GraphEdge Edge)>();
+            var pending = new Queue<Guid>();
+            pending.Enqueue(sourceId);
+            while (!parents.ContainsKey(sinkId) && pending.TryDequeue(out var currentId))
+            {
+                foreach (var (targetId, edge) in adapter.GetNeighbors(currentId))
+                {
+                    if (targetId != sourceId && remaining[edge.Id] > 0 && parents.TryAdd(targetId, (currentId, edge)))
+                    {
+                        pending.Enqueue(targetId);
+                    }
+                }
+            }
+
+            if (!parents.ContainsKey(sinkId))
+            {
+                yield break;
+            }
+
+            var path = BuildPath(sourceId, sinkId, parents);
+            var edges = path.Skip(1).Select(id => parents[id].Edge.Id).ToArray();
+            var amount = edges.Min(id => remaining[id]);
+            foreach (var edgeId in edges)
+            {
+                remaining[edgeId] -= amount;
+            }
+
+            var labels = string.Join(" → ", path.Select(id => adapter.GetNode(id).Label));
+            yield return $"{labels} — поток {Number(amount)}.";
         }
     }
 

@@ -100,12 +100,65 @@ public sealed class GraphAlgorithmsServiceTests
         Assert.Equal(1d, Edge(graph, "b", "c").Flow);
         Assert.Equal(1d, Edge(graph, "a", "d").Flow);
         Assert.All(result.Steps[0].EdgeFlows!.Values, flow => Assert.Equal(0d, flow));
-        var firstAugmentation = result.Steps[1].EdgeFlows!;
-        var rerouting = Assert.Single(
-            result.Steps,
-            step => step.Description.Contains("обратная остаточная дуга", StringComparison.Ordinal));
-        Assert.Equal(1d, firstAugmentation[Edge(graph, "a", "c").Id]);
-        Assert.Equal(0d, rerouting.EdgeFlows![Edge(graph, "a", "c").Id]);
+        var augmentations = result.Steps.Where(step => step.Description.StartsWith("Поток увеличен", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(2, augmentations.Length);
+        var rerouting = Assert.Single(result.Steps, step =>
+            step.Description.StartsWith("Переходим", StringComparison.Ordinal)
+            && step.Details.Contains("обратный переход из c в a по дуге a → c", StringComparison.Ordinal));
+        Assert.Equal(Edge(graph, "a", "c").Id, Assert.Single(rerouting.ActiveEdges));
+        Assert.Contains("положительный поток (1 > 0)", rerouting.Details);
+        Assert.Equal(1d, augmentations[0].EdgeFlows![Edge(graph, "a", "c").Id]);
+        Assert.Equal(1d, rerouting.EdgeFlows![Edge(graph, "a", "c").Id]);
+        Assert.Equal(0d, augmentations[1].EdgeFlows![Edge(graph, "a", "c").Id]);
+        var finalStep = result.Steps[^1];
+        Assert.Contains("Максимальный поток из s в t равен 2.", finalStep.Details);
+        Assert.Contains("s → a → d → t — поток 1.", finalStep.Details);
+        Assert.Contains("s → b → c → t — поток 1.", finalStep.Details);
+        Assert.DoesNotContain("s → a → c → t", finalStep.Details);
+    }
+
+    [Fact]
+    public void MaximumFlow_FinalPathsCanShareAnEdge()
+    {
+        var graph = CreateGraph(("s", "a", 5d), ("a", "t", 2d), ("a", "b", 3d), ("b", "t", 3d));
+
+        var result = _algorithms.MaximumFlow(graph, Id(graph, "s"), Id(graph, "t"));
+
+        Assert.Equal(5d, result.Value);
+        Assert.Contains("s → a → t — поток 2.", result.Steps[^1].Details);
+        Assert.Contains("s → a → b → t — поток 3.", result.Steps[^1].Details);
+        Assert.Equal(5d, Edge(graph, "s", "a").Flow);
+    }
+
+    [Fact]
+    public void MaximumFlow_SearchesInDepthAndBacktracksFromDeadEnds()
+    {
+        var graph = CreateGraph(
+            ("s", "a", 1d),
+            ("s", "t", 1d),
+            ("a", "b", 1d),
+            ("a", "c", 1d),
+            ("c", "t", 1d));
+
+        var result = _algorithms.MaximumFlow(graph, Id(graph, "s"), Id(graph, "t"));
+
+        var firstAugmentation = result.Steps.First(step =>
+            step.Description.StartsWith("Поток увеличен", StringComparison.Ordinal));
+        Assert.Equal(0d, firstAugmentation.EdgeFlows![Edge(graph, "s", "t").Id]);
+        Assert.Equal(1d, firstAugmentation.EdgeFlows[Edge(graph, "c", "t").Id]);
+        var firstTransition = result.Steps.First(step => step.Description == "Переходим из s в a.");
+        Assert.Equal(Edge(graph, "s", "a").Id, Assert.Single(firstTransition.ActiveEdges));
+        Assert.Contains("Проверяем прямую дугу s → a.", firstTransition.Details);
+        Assert.Contains("Пропускная способность больше потока (1 > 0)", firstTransition.Details);
+        Assert.Contains("Добавляем вершину a в стек обхода в глубину.", firstTransition.Details);
+        Assert.EndsWith("a, s.", firstTransition.Frontier);
+
+        var backtrack = Assert.Single(result.Steps, step => step.Description == "Возвращаемся к a.");
+        Assert.EndsWith("a, s.", backtrack.Frontier);
+        var calculation = result.Steps.First(step => step.Description == "Рассчитываем новый поток на дуге c → t.");
+        Assert.Contains("0 + 1 = 1", calculation.Details);
+        Assert.Equal(0d, calculation.EdgeFlows![Edge(graph, "c", "t").Id]);
+        Assert.Equal(2d, result.Value);
     }
 
     [Fact]
