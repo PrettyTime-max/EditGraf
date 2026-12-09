@@ -372,8 +372,8 @@ public sealed class GraphFileService
         }
 
         var graph = new GraphModel { IsDirected = isDirected || preserveEndpoints, Nodes = nodes, Edges = edges };
-        graph.ChangeDirection(isDirected);
         ValidateGraph(graph);
+        graph.ChangeDirection(isDirected);
         return graph;
     }
 

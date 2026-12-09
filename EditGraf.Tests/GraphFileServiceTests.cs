@@ -80,6 +80,29 @@ public sealed class GraphFileServiceTests
     }
 
     [Fact]
+    public void MatrixImport_RejectsNegativeWeightButAcceptsIncidenceDirectionSign()
+    {
+        const string adjacency = "Матрица смежности;Ориентированный\nВершина;A;B\nA;0;[-2/3]\nB;0;0";
+        const string incidence = "Матрица инцидентности;Ориентированный\nВершина;A→B\nA;[-2/3]\nB;[2/3]";
+
+        Assert.Throws<InvalidDataException>(() => _files.ImportAdjacencyCsv(adjacency));
+        var graph = _files.ImportAdjacencyCsv(incidence);
+        var edge = Assert.Single(graph.Edges);
+        Assert.Equal(2d, edge.Weight);
+        Assert.Equal(graph.Nodes[0].Id, edge.SourceId);
+    }
+
+    [Fact]
+    public void CsvImport_RejectsNegativeFlowOnTheHiddenReturnArc()
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        var csv = $"EditGraf adjacency v3,undirected\nid,label,x,y,{a},{b}\n{a},A,0,0,,1/3/0\n{b},B,0,0,2/3/-1,";
+
+        Assert.Throws<InvalidDataException>(() => _files.ImportAdjacencyCsv(csv));
+    }
+
+    [Fact]
     public void AdjacencyCsvImport_RejectsAsymmetricUndirectedMatrix()
     {
         var first = Guid.NewGuid();

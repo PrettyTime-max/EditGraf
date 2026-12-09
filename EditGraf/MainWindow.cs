@@ -662,7 +662,7 @@ public sealed class MainWindow : Window
         }
         catch
         {
-            SetStatus("Не удалось импортировать CSV. Проверьте матрицу смежности и формат файла.", true);
+            SetStatus("Не удалось импортировать CSV. Проверьте формат матрицы. Вес, поток и пропускная способность должны быть неотрицательными.", true);
         }
     });
 
@@ -1417,10 +1417,11 @@ public sealed class MainWindow : Window
             _propertiesPanel.Children.Add(CreateButton("Применить параметры", () =>
             {
                 if (!TryParseFinite(weight.Text, out var parsedWeight)
+                    || parsedWeight < 0
                     || !TryParseFinite(capacity.Text, out var parsedCapacity)
                     || parsedCapacity < 0)
                 {
-                    SetStatus("Введите конечный вес и неотрицательную пропускную способность.", true);
+                    SetStatus("Вес и пропускная способность должны быть конечными числами, равными нулю или больше.", true);
                     return;
                 }
 

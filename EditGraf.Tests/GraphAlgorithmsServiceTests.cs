@@ -57,8 +57,8 @@ public sealed class GraphAlgorithmsServiceTests
     public void ShortestPath_ShowsEachExaminedEdgeIncludingRejectedAlternatives()
     {
         var graph = CreateGraph(("A", "B", 1d), ("A", "C", 4d), ("A", "D", 8d),
-            ("B", "A", 1d), ("B", "C", 3d), ("B", "D", 2d), ("D", "C", 5d));
-        var result = _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "D"));
+            ("B", "A", 1d), ("B", "C", 3d), ("B", "D", 2d), ("D", "C", 5d), ("C", "E", 1d));
+        var result = _algorithms.ShortestPath(graph, Id(graph, "A"), Id(graph, "E"));
         var checks = result.Steps.Where(step => step.ActiveEdges.Count > 0).ToArray();
 
         Assert.Equal(graph.Edges.Select(edge => edge.Id), checks.Select(step => Assert.Single(step.ActiveEdges)));
@@ -68,8 +68,24 @@ public sealed class GraphAlgorithmsServiceTests
         Assert.Equal(3d, checks[5].Distances![Id(graph, "D")]);
         Assert.Contains("более длинный", checks[6].Description);
         Assert.Equal(4d, checks[6].Distances![Id(graph, "C")]);
-        Assert.Equal(new[] { "A", "B", "D" }, result.Path.Select(id => Label(graph, id)));
+        Assert.Equal(new[] { "A", "C", "E" }, result.Path.Select(id => Label(graph, id)));
         Assert.Empty(result.Steps[^1].ActiveEdges);
+    }
+
+    [Fact]
+    public void ShortestPath_StopsWhenTargetDistanceIsFinal()
+    {
+        var graph = CreateGraph(("a", "b", 10d), ("a", "c", 2d), ("c", "b", 1d),
+            ("a", "d", 5d), ("d", "e", 1d), ("b", "f", 0d));
+
+        var result = _algorithms.ShortestPath(graph, Id(graph, "a"), Id(graph, "b"));
+
+        Assert.Equal(3d, result.Value);
+        Assert.Equal(new[] { "a", "c", "b" }, result.Path.Select(id => Label(graph, id)));
+        Assert.Equal(Id(graph, "b"), Assert.Single(result.Steps[^1].ActiveNodes));
+        Assert.Equal(3, result.Steps[^1].VisitedNodes.Count);
+        Assert.DoesNotContain(result.Steps, step => step.ActiveEdges.Contains(Edge(graph, "b", "f").Id));
+        Assert.DoesNotContain(result.Steps, step => step.ActiveEdges.Contains(Edge(graph, "d", "e").Id));
     }
 
     [Fact]

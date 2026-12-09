@@ -62,6 +62,19 @@ public sealed class GraphAlgorithmsService
             {
                 $"Из очереди выбрана {name} с наименьшим расстоянием {Number(priority.Distance)}. Это расстояние зафиксировано."
             };
+            if (currentId == endId)
+            {
+                details.Add("Веса рёбер неотрицательны, поэтому дальнейшие переходы не могут сократить путь до этой вершины.");
+                steps.Add(CreateStep($"Достигнута конечная вершина {name}. Поиск завершён.",
+                    [endId], visited, [], [], details: details, distances: distances));
+
+                var path = BuildPath(startId, endId, parents);
+                return new AlgorithmResult(steps.AsReadOnly(),
+                    $"Кратчайший путь: {string.Join(" → ", path.Select(id => adapter.GetNode(id).Label))}; " +
+                    $"длина: {distances[endId].ToString("R", CultureInfo.InvariantCulture)}.",
+                    path.AsReadOnly(), distances[endId]);
+            }
+
             if (currentId == startId)
                 details.Add("Расстояние до начальной вершины равно 0, до остальных изначально равно ∞.");
             var neighbors = adapter.GetNeighbors(currentId).ToArray();
@@ -112,25 +125,10 @@ public sealed class GraphAlgorithmsService
 
         var unreachable = NodeLabels(OrderByLabel(distances.Keys.Where(id => !visited.Contains(id)), adapter), adapter);
         steps.Add(CreateStep("Поиск завершён.", [], visited, [], [], QueueState(),
-            details: [unreachable.Length == 0 ? "Все вершины обработаны." : $"Недостижимы из старта: {unreachable}."],
+            details: [$"Недостижимы из старта: {unreachable}."],
             distances: distances));
 
-        if (double.IsPositiveInfinity(distances[endId]))
-        {
-            return new AlgorithmResult(
-                steps.AsReadOnly(),
-                "Нет маршрута",
-                Array.Empty<Guid>(),
-                double.PositiveInfinity);
-        }
-
-        var path = BuildPath(startId, endId, parents);
-        return new AlgorithmResult(
-            steps.AsReadOnly(),
-            $"Кратчайший путь: {string.Join(" → ", path.Select(id => adapter.GetNode(id).Label))}; " +
-            $"длина: {distances[endId].ToString("R", CultureInfo.InvariantCulture)}.",
-            path.AsReadOnly(),
-            distances[endId]);
+        return new AlgorithmResult(steps.AsReadOnly(), "Нет маршрута", [], double.PositiveInfinity);
     }
 
     public AlgorithmResult BellmanFord(GraphModel graph, Guid startId, Guid endId)
@@ -180,7 +178,7 @@ public sealed class GraphAlgorithmsService
                 var to = adapter.GetNode(target).Label;
                 if (!double.IsFinite(distances[source]))
                 {
-                    details.Add($"{from} → {to} (вес {Number(edge.Weight)}): до {from} пока нет пути.");
+                    details.Add($"Пропускаем переход {from} → {to} весом {Number(edge.Weight)}. Путь до {from} пока не найден.");
                     continue;
                 }
 
@@ -188,14 +186,14 @@ public sealed class GraphAlgorithmsService
                 var calculation = DescribeRelaxation(from, to, distances[source], edge.Weight, candidate, distances[target]);
                 if (candidate >= distances[target])
                 {
-                    details.Add($"{calculation}. Расстояние оставлено без изменения.");
+                    details.Add($"{calculation}. Сохраняем прежнее расстояние до {to}.");
                     continue;
                 }
 
                 distances[target] = candidate;
                 parents[target] = (source, edge);
                 changed++;
-                details.Add($"{calculation}. Новое расстояние принято, предшественник — {from}.");
+                details.Add($"{calculation}. Обновляем расстояние до {to}. Предшественником вершины {to} становится {from}.");
                 steps.Add(CreateStep(
                     $"Проход {pass}: обновлено расстояние до {to}.",
                     [source, target],
@@ -208,9 +206,9 @@ public sealed class GraphAlgorithmsService
             }
 
             if (changed == 0)
-                details.Add("Расстояния больше не меняются. Основные проходы завершены.");
+                details.Add("За весь проход ни одно расстояние не уменьшилось. Завершаем перебор рёбер.");
             steps.Add(CreateStep(
-                $"Проход {pass}: обновлений расстояния — {changed}.",
+                $"Проход {pass} завершён. Число обновлений — {changed}.",
                 [],
                 nodes.Where(id => double.IsFinite(distances[id])),
                 [],
@@ -248,7 +246,7 @@ public sealed class GraphAlgorithmsService
             ? "После основных проходов ни одно ребро не уменьшает расстояние. Достижимых отрицательных циклов нет."
             : $"Вершины под влиянием отрицательного цикла: {NodeLabels(OrderByLabel(affected, adapter), adapter)}. " +
               (affected.Contains(endId) ? "Конечная вершина среди них." : "Конечная вершина вне этого множества."));
-        steps.Add(CreateStep("Проверка отрицательных циклов.",
+        steps.Add(CreateStep("Проверка на наличие циклов отрицательного веса.",
             affected, nodes.Where(id => double.IsFinite(distances[id])),
             improvingArcs.Select(arc => arc.Edge.Id), parents.Values.Select(parent => parent.Edge.Id),
             details: cycleDetails,
@@ -258,7 +256,7 @@ public sealed class GraphAlgorithmsService
         if (affected.Contains(endId))
         {
             return new AlgorithmResult(steps.AsReadOnly(),
-                "Кратчайший путь не определён: на маршруте доступен цикл отрицательного веса.",
+                "Кратчайший путь не определён. На пути к конечной вершине можно повторять цикл отрицательного веса и каждый раз уменьшать длину пути.",
                 Array.Empty<Guid>(), double.NegativeInfinity);
         }
 
@@ -271,8 +269,8 @@ public sealed class GraphAlgorithmsService
 
         var path = BuildPath(startId, endId, parents);
         return new AlgorithmResult(steps.AsReadOnly(),
-            $"Кратчайший путь: {string.Join(" → ", path.Select(id => adapter.GetNode(id).Label))}; " +
-            $"длина: {distances[endId].ToString("R", CultureInfo.InvariantCulture)}.",
+            $"Кратчайший путь: {string.Join(" → ", path.Select(id => adapter.GetNode(id).Label))}. " +
+            $"Длина пути — {Number(distances[endId])}.",
             path.AsReadOnly(), distances[endId]);
     }
 
@@ -281,7 +279,7 @@ public sealed class GraphAlgorithmsService
         var label = adapter.GetNode(id).Label;
         var distances = adapter.Graph.Vertices.ToDictionary(vertex => vertex,
             vertex => vertex == id ? 0d : double.PositiveInfinity);
-        var step = CreateStep($"Начальная и конечная вершина: {label}.", [id], [id], [], [],
+        var step = CreateStep($"{label} — одновременно начало и конец пути.", [id], [id], [], [],
             distances: distances);
         return new AlgorithmResult([step], $"Кратчайший путь: {label}. Длина: 0.", [id], 0);
     }
@@ -313,9 +311,9 @@ public sealed class GraphAlgorithmsService
         if (sourceId == sinkId)
         {
             var label = adapter.GetNode(sourceId).Label;
-            var step = CreateStep($"Источник и сток совпадают: {label}.",
+            var step = CreateStep($"Исток и сток совпадают: {label}.",
                 [sourceId], [sourceId], [], [], edgeFlows: SnapshotFlows(graph),
-                details: ["Источник и сток совпадают, поэтому максимальный поток равен 0."]);
+                details: ["Исток и сток совпадают, поэтому максимальный поток равен 0."]);
             return new AlgorithmResult([step], "Максимальный поток: 0.", [], 0);
         }
 
@@ -329,8 +327,8 @@ public sealed class GraphAlgorithmsService
             [],
             [],
             edgeFlows: flows,
-            details: [$"Источник — {adapter.GetNode(sourceId).Label}, сток — {adapter.GetNode(sinkId).Label}.",
-                "Форд — Фалкерсон ищет увеличивающий путь обходом в глубину по переходам с положительной остаточной пропускной способностью."]));
+            details: [$"Исток — {adapter.GetNode(sourceId).Label}, сток — {adapter.GetNode(sinkId).Label}.",
+                "Алгоритм Форда — Фалкерсона ищет увеличивающий путь обходом в глубину по переходам с положительной остаточной пропускной способностью."]));
         var totalFlow = 0d;
 
         while (true)
@@ -362,7 +360,7 @@ public sealed class GraphAlgorithmsService
                     totalFlow == 0 ? "Сток недостижим по дугам с положительной пропускной способностью."
                         : "Увеличивающих путей больше нет.",
                     [], reachable, [], selectedEdges,
-                    $"Достижимы из источника: {NodeLabels(OrderByLabel(reachable, adapter), adapter)}",
+                    $"Вершины, достижимые из истока в остаточной сети: {NodeLabels(OrderByLabel(reachable, adapter), adapter)}",
                     edgeFlows: flows,
                     details: details));
                 break;
@@ -384,7 +382,7 @@ public sealed class GraphAlgorithmsService
             var nextTotal = totalFlow + bottleneck;
             if (!double.IsFinite(nextTotal))
             {
-                throw new InvalidOperationException("The maximum flow exceeds the supported numeric range.");
+                throw new InvalidOperationException("Значение максимального потока выходит за допустимый числовой диапазон.");
             }
 
             var activeNodes = path.Select(arc => arc.ToId).Prepend(sourceId).ToHashSet();
@@ -404,8 +402,8 @@ public sealed class GraphAlgorithmsService
             steps.Add(CreateStep(
                 $"Наибольшее увеличение потока по этому пути — {Number(bottleneck)}.",
                 activeNodes, reachable, activeEdges, selectedEdges, edgeFlows: flows,
-                details: [$"Берём наименьший остаток среди переходов пути. " +
-                    $"min({string.Join(", ", path.Select(arc => Number(arc.ResidualCapacity)))}) = {Number(bottleneck)}."]));
+                details: [$"Выбираем наименьшую остаточную пропускную способность на пути. " +
+                    $"min({string.Join("; ", path.Select(arc => Number(arc.ResidualCapacity)))}) = {Number(bottleneck)}."]));
 
             var updates = new List<(GraphEdge Edge, double Flow)>();
             foreach (var arc in path)
@@ -446,7 +444,7 @@ public sealed class GraphAlgorithmsService
 
         return new AlgorithmResult(
             steps.AsReadOnly(),
-            totalFlow == 0 ? "Нет маршрута" : $"Максимальный поток: {totalFlow.ToString("R", CultureInfo.InvariantCulture)}.",
+            totalFlow == 0 ? "Нет маршрута" : $"Максимальный поток: {Number(totalFlow)}.",
             Array.Empty<Guid>(),
             totalFlow);
     }
@@ -777,7 +775,7 @@ public sealed class GraphAlgorithmsService
         void AddSearchStep(string description, Guid[] nodes, Guid[] edges, params string[] details)
         {
             steps.Add(CreateStep(description, nodes, marked, edges, selectedEdges,
-                $"Стек обхода (с вершины): {OrEmpty(NodeLabels(frontier.Select(item => item.VertexId), adapter))}.",
+                $"Стек обхода (сверху вниз): {OrEmpty(NodeLabels(frontier.Select(item => item.VertexId), adapter))}.",
                 edgeFlows: flows, details: details));
         }
 
@@ -822,7 +820,7 @@ public sealed class GraphAlgorithmsService
                 {
                     var reason = arc.IsForward
                         ? $"Пропускная способность исчерпана ({capacity} = {flow})."
-                        : $"Поток по исходной дуге равен {flow}, уменьшать его нельзя.";
+                        : $"Поток по исходной дуге равен {flow}. Уменьшить его нельзя.";
                     AddSearchStep($"Пропускаем переход {current} → {target}.", nodes, edges,
                         connection, $"Вершина {target} ещё не посещена. {reason}");
                     continue;
@@ -943,7 +941,8 @@ public sealed class GraphAlgorithmsService
 
     private static string DescribeRelaxation(string source, string target,
         double distance, double weight, double candidate, double previous) =>
-        $"{source} → {target}: {Number(distance)} + ({Number(weight)}) = {Number(candidate)}, прежде {Number(previous)}";
+        $"{source} → {target}: {Number(distance)} + ({Number(weight)}) = {Number(candidate)}. " +
+        $"Прежнее расстояние до {target} — {Number(previous)}";
 
     private static string NodeLabels(IEnumerable<Guid> ids, GraphAdapter adapter) =>
         string.Join(", ", ids.Select(id => adapter.GetNode(id).Label));

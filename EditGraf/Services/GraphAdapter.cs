@@ -50,6 +50,11 @@ internal sealed class GraphAdapter
                 throw new ArgumentException("The graph contains a null edge or duplicate edge ID.", nameof(model));
             }
 
+            if (modelEdge.Weight < 0 || modelEdge.Flow < 0)
+            {
+                throw new ArgumentException("Вес ребра и поток должны быть неотрицательными.", nameof(model));
+            }
+
             if (!nodes.ContainsKey(modelEdge.SourceId) || !nodes.ContainsKey(modelEdge.TargetId))
             {
                 throw new ArgumentException("An edge references a node that does not exist.", nameof(model));
