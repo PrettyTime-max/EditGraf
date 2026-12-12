@@ -10,6 +10,7 @@ namespace EditGraf.Controls;
 public sealed class GraphSurface : Control
 {
     private const double NodeRadius = 25;
+    private const double OppositeArcOffset = 10;
     private Guid? _pendingSourceId;
     private GraphNode? _draggedNode;
     private double _dragOffsetX;
@@ -475,20 +476,43 @@ public sealed class GraphSurface : Control
     {
         var sourcePoint = new Point(source.X, source.Y);
         var targetPoint = new Point(target.X, target.Y);
-        var direction = targetPoint - sourcePoint;
-        var length = Math.Sqrt(direction.X * direction.X + direction.Y * direction.Y);
+        var direction = new Vector(target.X - source.X, target.Y - source.Y);
+        var length = direction.Length;
         if (length <= 2 * NodeRadius)
         {
             return null;
         }
 
         var unit = direction / length;
-        // Each direction owns the half nearest its arrow, for both painting and selection.
-        var hasReturnArc = Graph.IsDirected && Graph.Edges.Any(other =>
-            other.SourceId == edge.TargetId && other.TargetId == edge.SourceId);
-        var start = hasReturnArc ? sourcePoint + direction / 2 : sourcePoint + unit * NodeRadius;
-        return (start, targetPoint - unit * NodeRadius, unit);
+        var offset = GetOppositeArcOffset(edge.SourceId, edge.TargetId, unit);
+        var inset = EdgeInset(offset);
+        return (sourcePoint + unit * inset + offset, targetPoint - unit * inset + offset, unit);
     }
+
+    internal Point GetPathMarkerPosition(GraphNode source, GraphNode target, double fraction)
+    {
+        var start = new Point(source.X, source.Y);
+        var direction = new Vector(target.X - source.X, target.Y - source.Y);
+        var position = start + direction * fraction;
+        var length = direction.Length;
+        if (length <= 2 * NodeRadius)
+        {
+            return position;
+        }
+
+        var offset = GetOppositeArcOffset(source.Id, target.Id, direction / length);
+        var distanceFromNearestCenter = Math.Min(fraction, 1 - fraction) * length;
+        return position + offset * Math.Min(1, distanceFromNearestCenter / EdgeInset(offset));
+    }
+
+    private Vector GetOppositeArcOffset(Guid sourceId, Guid targetId, Vector unit)
+    {
+        var hasReturnArc = Graph.IsDirected && Graph.Edges.Any(other =>
+            other.SourceId == targetId && other.TargetId == sourceId);
+        return hasReturnArc ? new Vector(-unit.Y, unit.X) * OppositeArcOffset : default;
+    }
+
+    private static double EdgeInset(Vector offset) => Math.Sqrt(NodeRadius * NodeRadius - offset.SquaredLength);
 
     private static double DistanceToSegment(Point point, Point start, Point end)
     {

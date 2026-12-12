@@ -36,6 +36,23 @@ public sealed class GraphAlgorithmsServiceTests
             ((ISet<Guid>)steps[0].VisitedNodes).Add(Id(graph, "B")));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Traverse_UsesTheArcInTheDirectionOfTravel(bool breadthFirst)
+    {
+        var graph = CreateGraph(("A", "B"), ("B", "A"));
+
+        foreach (var (source, target) in new[] { ("A", "B"), ("B", "A") })
+        {
+            var steps = _algorithms.Traverse(graph, Id(graph, source), breadthFirst).ToArray();
+
+            Assert.Equal(2, steps.Length);
+            Assert.Equal(Id(graph, target), Assert.Single(steps[1].ActiveNodes));
+            Assert.Equal(Edge(graph, source, target).Id, Assert.Single(steps[1].ActiveEdges));
+        }
+    }
+
     [Fact]
     public void ShortestPath_SupportsZeroWeightsAndRespectsDirectedDisconnectedEdges()
     {

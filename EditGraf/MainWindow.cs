@@ -46,7 +46,7 @@ public sealed class MainWindow : Window
     private readonly StackPanel _propertiesPanel = new();
     private readonly ListBox _logList = new();
     private readonly Dictionary<EditorMode, Button> _toolButtons = [];
-    private readonly TextBlock _statusText = new();
+    private readonly TextBlock _statusText = new() { Foreground = Brush.Parse("#334155") };
     private readonly TextBlock _stepText = new();
     private readonly TextBlock _stepDetails = MakeText("");
     private readonly RowDefinition _stepDetailsRow = new(new GridLength(0));
@@ -60,9 +60,8 @@ public sealed class MainWindow : Window
     private readonly Button _playButton = new() { Content = "▶  Запустить" };
     private readonly StackPanel _startPickerRow = new() { Spacing = 9 };
     private readonly StackPanel _endPickerRow = new() { Spacing = 7 };
-    private readonly TextBlock _spanningTreeError = new()
+    private readonly TextBlock _errorText = new()
     {
-        Text = "Невозможно построить остовное дерево для ориентированного графа. Выберите неориентированный граф.",
         FontSize = 13,
         Foreground = Brush.Parse("#B91C1C"),
         TextWrapping = TextWrapping.Wrap,
@@ -407,7 +406,7 @@ public sealed class MainWindow : Window
         playback.Children.Add(CreateButton("▶|", NextStep));
         playback.Children.Add(CreateButton("↺", ResetPlayback));
         algorithmContent.Children.Add(playback);
-        algorithmContent.Children.Add(_spanningTreeError);
+        algorithmContent.Children.Add(_errorText);
         algorithmContent.Children.Add(MakeText("Пробел — запуск/пауза · ← / → — шаги"));
         var speedLabel = MakeText("");
         void UpdateSpeedLabel() => speedLabel.Text = $"Скорость: {_speedSlider.Value:0.##}×";
@@ -804,7 +803,7 @@ public sealed class MainWindow : Window
         var isPrim = IsPrim(kind);
         if (isSpanningTree && _graph.IsDirected)
         {
-            _spanningTreeError.IsVisible = true;
+            SetStatus("Невозможно построить остовное дерево для ориентированного графа. Выберите неориентированный граф.", true);
             return;
         }
 
@@ -986,6 +985,7 @@ public sealed class MainWindow : Window
 
     private void InvalidateAlgorithmRun()
     {
+        _errorText.IsVisible = false;
         if (_result is null && _steps.Length == 0)
         {
             return;
@@ -1223,9 +1223,7 @@ public sealed class MainWindow : Window
             return;
         }
 
-        _surface.MarkerPosition = new Point(
-            start.X + (end.X - start.X) * segmentFraction,
-            start.Y + (end.Y - start.Y) * segmentFraction);
+        _surface.MarkerPosition = _surface.GetPathMarkerPosition(start, end, segmentFraction);
         _surface.Refresh();
     }
 
@@ -1325,11 +1323,6 @@ public sealed class MainWindow : Window
     private void ModelChanged(string message, bool clearFlows = true)
     {
         _graphRevision++;
-        if (!_graph.IsDirected)
-        {
-            _spanningTreeError.IsVisible = false;
-        }
-
         StopPlayback(clearMarker: true);
         _result = null;
         _steps = [];
@@ -1465,7 +1458,6 @@ public sealed class MainWindow : Window
     private void UpdateAlgorithmFields()
     {
         var kind = _algorithmCombo.SelectedItem?.ToString() ?? "";
-        _spanningTreeError.IsVisible = false;
         _startPickerRow.IsVisible = !IsMstAlgorithm(kind) || IsPrim(kind);
         _endPickerRow.IsVisible = IsShortestPathAlgorithm(kind) || IsFlowAlgorithm(kind);
         _surface.ShowCapacities = IsFlowAlgorithm(kind);
@@ -1556,8 +1548,9 @@ public sealed class MainWindow : Window
 
     private void SetStatus(string text, bool error = false)
     {
-        _statusText.Text = text;
-        _statusText.Foreground = error ? Brush.Parse("#B91C1C") : Brush.Parse("#334155");
+        _errorText.Text = error ? text : "";
+        _errorText.IsVisible = error;
+        _statusText.Text = error ? "" : text;
     }
 
     private static bool TryParseFinite(string? value, out double result) =>
